@@ -1,40 +1,110 @@
 # Windows smoke test for FrankenJHP.
 #
-#   pwsh scripts/smoke.ps1
+#   pwsh scripts/smoke.ps1                 # fake FastCGI responder
+#   pwsh scripts/smoke.ps1 -JhpFpm C:\jhp\jhp-fpm.exe
+#                                          # real JHP, supervised process
+#   pwsh scripts/smoke.ps1 -Embedded -LibJhp C:\jhp\dist\win64\libjhp.dll
+#                                          # libjhp inside this process
 #
-# Starts frankenjhp.exe on a spare port with the fake FastCGI responder and
-# asserts the HTTP surface (template dispatch, static files, front controller,
-# POST, path traversal). Pass -JhpFpm "C:\jhp\jhp-fpm.exe" to use a real JHP.
+# The embedded mode is the Windows counterpart of `scripts/smoke.sh --embedded`.
+# It builds with `-tags jhp_embed`, so it needs cgo and a libjhp built against a
+# `--shared` libnode. -AppRoot defaults to the directory holding the DLL, which
+# is where a JHP win64 release keeps jhp-embed.cjs, jhp-runtime.cjs and ext\.
 
 [CmdletBinding()]
 param(
     [int]$Port = 30081,
-    [string]$JhpFpm = ""
+    [string]$JhpFpm = "",
+    [switch]$Embedded,
+    [string]$LibJhp = "",
+    [string]$AppRoot = "",
+    [int]$Workers = 0
 )
 
 $ErrorActionPreference = "Stop"
 Set-Location (Join-Path $PSScriptRoot "..")
 
 $bin = "build\bin\windows-amd64"
-if (-not (Test-Path (Join-Path $bin "frankenjhp.exe"))) {
+New-Item -ItemType Directory -Force -Path $bin | Out-Null
+
+$exe = if ($Embedded) { Join-Path $bin "frankenjhp-embed.exe" } else { Join-Path $bin "frankenjhp.exe" }
+
+if ($Embedded) {
+    Write-Host "==> building (cgo, -tags jhp_embed)"
+    $env:CGO_ENABLED = "1"
+    # Always rebuild: a stale embed binary would hide a broken binding behind a
+    # green smoke test.
+    go build -tags jhp_embed -o $exe ./cmd/frankenjhp
+    if ($LASTEXITCODE -ne 0) { throw "go build -tags jhp_embed failed" }
+} elseif (-not (Test-Path $exe)) {
     Write-Host "==> building"
-    New-Item -ItemType Directory -Force -Path $bin | Out-Null
-    go build -o (Join-Path $bin "frankenjhp.exe") ./cmd/frankenjhp
+    go build -o $exe ./cmd/frankenjhp
     if ($LASTEXITCODE -ne 0) { throw "go build frankenjhp failed" }
 }
+
 if (-not (Test-Path (Join-Path $bin "fakefpm.exe"))) {
     go build -o (Join-Path $bin "fakefpm.exe") ./cmd/fakefpm
     if ($LASTEXITCODE -ne 0) { throw "go build fakefpm failed" }
 }
 
-$backend = if ($JhpFpm) { $JhpFpm } else { (Resolve-Path (Join-Path $bin "fakefpm.exe")).Path }
+if ($Embedded) {
+    $lib = if ($LibJhp) {
+        $LibJhp
+    } elseif ($env:JHP_EMBED_LIBRARY) {
+        $env:JHP_EMBED_LIBRARY
+    } else {
+        "..\jhp\dist\win64\libjhp.dll"
+    }
+    if (-not (Test-Path $lib)) {
+        throw "libjhp.dll not found at $lib; pass -LibJhp <path> (build it: jhp\build\windows\build-embed.ps1)"
+    }
+    $lib = (Resolve-Path $lib).Path
+    $env:JHP_EMBED_LIBRARY = $lib
+    if (-not $AppRoot) { $AppRoot = Split-Path $lib -Parent }
+    $AppRoot = (Resolve-Path $AppRoot).Path
+    if (-not (Test-Path (Join-Path $AppRoot "jhp-embed.cjs"))) {
+        throw "jhp-embed.cjs not found in $AppRoot (that directory is what -AppRoot points at)"
+    }
+    # The DLL's own dependencies (jhp8ts.dll, VC runtime) sit next to it in a
+    # JHP release, and libnode is loaded by name, so PATH has to see them.
+    $env:PATH = "$AppRoot;$env:PATH"
+    $backend = "libjhp in-process"
+} else {
+    $backend = if ($JhpFpm) { $JhpFpm } else { (Resolve-Path (Join-Path $bin "fakefpm.exe")).Path }
+}
+
 $root = (Resolve-Path "examples\public").Path
 $work = Join-Path ([System.IO.Path]::GetTempPath()) ("fjhp-smoke-" + [System.Guid]::NewGuid())
 New-Item -ItemType Directory -Force -Path $work | Out-Null
 $caddyfile = Join-Path $work "Caddyfile"
 $log = Join-Path $work "server.log"
+$errLog = "$log.err"
 
-@"
+$workersLine = if ($Embedded -and $Workers -gt 0) { "workers $Workers" } else { "" }
+if ($Embedded) {
+    @"
+{
+	admin off
+	auto_https off
+}
+
+:$Port {
+	root * $root
+
+	jhp_server {
+		engine embedded
+		app_root $AppRoot
+		$workersLine
+		watch
+		early_hints
+		max_body 8M
+	}
+
+	file_server
+}
+"@ | Set-Content -Path $caddyfile -Encoding utf8
+} else {
+    @"
 {
 	admin off
 	auto_https off
@@ -53,11 +123,12 @@ $log = Join-Path $work "server.log"
 	file_server
 }
 "@ | Set-Content -Path $caddyfile -Encoding utf8
+}
 
-Write-Host "==> starting frankenjhp.exe on :$Port (backend: $backend)"
-$server = Start-Process -FilePath (Join-Path $bin "frankenjhp.exe") `
+Write-Host "==> starting $(Split-Path $exe -Leaf) on :$Port (backend: $backend)"
+$server = Start-Process -FilePath $exe `
     -ArgumentList @("run", "--config", $caddyfile, "--adapter", "caddyfile") `
-    -RedirectStandardOutput $log -RedirectStandardError "$log.err" -PassThru
+    -RedirectStandardOutput $log -RedirectStandardError $errLog -PassThru
 
 $base = "http://127.0.0.1:$Port"
 $ready = $false
@@ -71,7 +142,7 @@ for ($i = 0; $i -lt 60; $i++) {
 }
 if (-not $ready) {
     Write-Host "--- server log ---"
-    Get-Content $log, "$log.err" -ErrorAction SilentlyContinue | Select-Object -Last 40
+    Get-Content $log, $errLog -ErrorAction SilentlyContinue | Select-Object -Last 40
     Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
     throw "server did not become ready"
 }
@@ -100,16 +171,79 @@ function Check([string]$label, [int]$want, [string]$url, [string]$needle = "") {
     Write-Host "ok   $label ($code)"
 }
 
-if ($JhpFpm) {
+$threads = @()
+if ($Embedded) {
+    # The workers really are OS threads: one per isolate, each pinned. The ready
+    # line carries both counts, so "N isolates on one thread" or "threads but no
+    # isolates" fails here instead of three requests later in a stack trace.
+    $lines = @()
+    foreach ($file in @($log, $errLog)) {
+        if (Test-Path $file) { $lines += Get-Content $file }
+    }
+    $readyLine = $lines | Where-Object { $_ -match "embedded JHP engine ready" } | Select-Object -First 1
+    if (-not $readyLine) {
+        Write-Host "FAIL workers: no 'embedded JHP engine ready' line"
+        $lines | Select-Object -Last 20 | ForEach-Object { Write-Host $_ }
+        $fail = 1
+    } else {
+        $workerCount = 0
+        $parsed = [regex]::Match($readyLine, '"workers":(\d+)')
+        if ($parsed.Success) { $workerCount = [int]$parsed.Groups[1].Value }
+        $threadMatch = [regex]::Match($readyLine, '"threads":\[([0-9,]*)\]')
+        if ($threadMatch.Success -and $threadMatch.Groups[1].Value) {
+            $threads = @($threadMatch.Groups[1].Value -split ',' | ForEach-Object { [int64]$_ })
+        }
+        $unique = @($threads | Sort-Object -Unique)
+        if ($workerCount -lt 1) {
+            Write-Host "FAIL workers: ready line has no worker count ($readyLine)"
+            $fail = 1
+        } elseif ($threads.Count -ne $workerCount) {
+            Write-Host "FAIL workers: $workerCount workers but $($threads.Count) threads ($readyLine)"
+            $fail = 1
+        } elseif ($unique.Count -ne $workerCount) {
+            Write-Host "FAIL workers: $workerCount workers shared only $($unique.Count) threads ($readyLine)"
+            $fail = 1
+        } else {
+            Write-Host "ok   workers are threads ($workerCount pinned OS threads: $($threads -join ','))"
+        }
+    }
+
+    Check "embedded render" 200 "$base/?name=win" "Hello, win!"
+    Check "embedded SAPI" 200 "$base/" "<code>embed</code>"
+} elseif ($JhpFpm) {
     Check "template renders" 200 "$base/?name=win" "Hello, win!"
-    Check "extension stripped" 200 "$base/about" "About"
 } else {
     Check "template via runtime" 200 "$base/" "fake-fpm /index.jhp"
-    Check "extension stripped" 200 "$base/about" "fake-fpm /about.jhp"
 }
+Check "extension stripped" 200 "$base/about" "About"
 Check "static asset" 200 "$base/app.css"
 Check "nested asset" 200 "$base/assets/app.js"
 Check "front controller" 200 "$base/deep/link"
+
+if ($Embedded) {
+    # Concurrency across the pinned threads: 12 requests in parallel runspaces,
+    # so they are genuinely in flight at the same time.
+    try {
+        $codes = @(1..12 | ForEach-Object -ThrottleLimit 12 -Parallel {
+            try {
+                $r = Invoke-WebRequest -Uri $using:base -UseBasicParsing -TimeoutSec 30
+                [int]$r.StatusCode
+            } catch {
+                if ($_.Exception.Response) { [int]$_.Exception.Response.StatusCode } else { 0 }
+            }
+        })
+        $badCodes = @($codes | Where-Object { $_ -ne 200 })
+        if ($badCodes.Count -gt 0) {
+            Write-Host "FAIL parallel: got $($codes -join ', ')"
+            $fail = 1
+        } else {
+            Write-Host "ok   parallel requests (12 x 200 across $($threads.Count) threads)"
+        }
+    } catch {
+        Write-Host "FAIL parallel: $($_.Exception.Message)"
+        $fail = 1
+    }
+}
 
 try {
     $post = Invoke-WebRequest -Uri "$base/" -Method Post -Body @{ a = 1 } -UseBasicParsing -TimeoutSec 10

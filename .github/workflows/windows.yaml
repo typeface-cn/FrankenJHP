@@ -86,24 +86,64 @@ jobs:
         shell: pwsh
         run: pwsh -NoProfile -File scripts/smoke.ps1 -Port 30081
 
-      - name: smoke test (real JHP runtime)
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.jhp_win64_zip_url != '' }}
+      # Runs the real runtime two ways on one download: as a supervised
+      # jhp-fpm process (FastCGI), and as libjhp inside this process. The second
+      # is the only place Windows sees the pinning design — num_workers OS
+      # threads, one isolate each — actually serving concurrent requests.
+      - name: smoke test (real JHP runtime: fpm + in-process)
         shell: pwsh
         env:
           JHP_ZIP: ${{ inputs.jhp_win64_zip_url }}
         run: |
           $ErrorActionPreference = "Stop"
+          $url = $env:JHP_ZIP
+          if (-not $url) {
+            # No URL supplied: try the newest JHP release so an ordinary push
+            # gets the coverage too. A lookup failure is not a build failure.
+            try {
+              $release = Invoke-RestMethod -TimeoutSec 30 `
+                -Uri "https://api.github.com/repos/typeface-cn/JHP/releases/latest" `
+                -Headers @{ "User-Agent" = "frankenjhp-ci" }
+              $asset = @($release.assets | Where-Object { $_.name -like "jhp-*-win64.zip" }) | Select-Object -First 1
+              if ($asset) { $url = $asset.browser_download_url }
+            } catch {
+              Write-Host "release lookup failed: $($_.Exception.Message)"
+            }
+          }
+          if (-not $url) {
+            Write-Host "no JHP win64 zip available (set jhp_win64_zip_url) — skipping"
+            exit 0
+          }
+
           $zip = Join-Path $env:RUNNER_TEMP "jhp-win64.zip"
-          curl.exe -fL --retry 3 --retry-delay 2 -o $zip $env:JHP_ZIP
-          if (-not (Test-Path $zip)) { throw "download failed" }
+          curl.exe -fL --retry 3 --retry-delay 2 -o $zip $url
+          if (-not (Test-Path $zip)) { throw "download failed: $url" }
           if ((Get-Item $zip).Length -lt 1MB) { throw "downloaded zip looks truncated" }
           $dir = Join-Path $env:RUNNER_TEMP "jhp"
           Expand-Archive -Path $zip -DestinationPath $dir -Force
+
           $fpm = Get-ChildItem -Path $dir -Recurse -Filter jhp-fpm.exe | Select-Object -First 1
           if (-not $fpm) { throw "jhp-fpm.exe not found in the zip" }
           Write-Host "using $($fpm.FullName)"
           & $fpm.FullName -v
           pwsh -NoProfile -File scripts/smoke.ps1 -Port 30082 -JhpFpm $fpm.FullName
+          if ($LASTEXITCODE -ne 0) { throw "fpm smoke failed" }
+
+          $lib = Get-ChildItem -Path $dir -Recurse -Filter libjhp.dll | Select-Object -First 1
+          if (-not $lib) {
+            Write-Host "zip has no libjhp.dll (pre-0.1.7 release) — skipping the in-process run"
+            exit 0
+          }
+          $appRoot = $lib.DirectoryName
+          if (-not (Test-Path (Join-Path $appRoot "jhp-embed.cjs"))) {
+            throw "$appRoot has libjhp.dll but no jhp-embed.cjs"
+          }
+          foreach ($dep in @("jhp8ts.dll", "jhp-runtime.cjs")) {
+            if (-not (Test-Path (Join-Path $appRoot $dep))) { throw "$dep is missing next to libjhp.dll" }
+          }
+          Write-Host "in-process: libjhp.dll at $appRoot"
+          pwsh -NoProfile -File scripts/smoke.ps1 -Port 30083 -Embedded -LibJhp $lib.FullName -AppRoot $appRoot
+          if ($LASTEXITCODE -ne 0) { throw "embedded smoke failed" }
 
       - name: pack release
         shell: pwsh

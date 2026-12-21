@@ -19,6 +19,10 @@ All notable changes to FrankenJHP are recorded here. The format follows
   `scripts/smoke.sh --embedded` 断言「线程数 == worker 数」。
 - `embed/pool_test.go`：worker 数等于线程数、40 个并发请求全对、单 worker 连跑三次
   请求 `globalThis` 不串、Close 后拒绝新请求。
+- `scripts/smoke.ps1` 增加 `-Embedded`：和 `smoke.sh --embedded` 对齐，断言
+  「线程数 == worker 数且互不相同」、12 个并行请求全 200、SAPI 报 `embed`。Windows CI
+  现在用一份 JHP win64 包跑两遍冒烟（fpm + 进程内），普通 push 会从 JHP 最新 release
+  取包，取不到就跳过而不是失败。
 
 ## 0.1.2 — 2026-12-21
 

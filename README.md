@@ -40,6 +40,16 @@ frankenjhp run --config Caddyfile --adapter caddyfile
    每个请求拿到一个干净的 realm —— 模板里 `globalThis.x = …` 只活到本次请求结束。所以请求
    之间不共享 JS 全局，共享的只有进程与文件系统，和 `jhp-fpm --workers N` 的语义一致。
 
+Windows 上等价的验证命令：
+
+```powershell
+# 进程内（需要 -tags jhp_embed 的构建，脚本会自己编）
+pwsh scripts/smoke.ps1 -Embedded -LibJhp ..\jhp\dist\win64\libjhp.dll
+```
+
+它会从启动日志里取出 `workers` 与 `threads` 两份清单，断言数量一致且线程号互不重复，
+再发 12 个并行请求全部要求 200 —— 也就是「N 个 worker 真的是 N 条线程，并且能同时干活」。
+
 ## 快速开始
 
 前置：Go 1.24+。内嵌模式还要求 `libjhp`（JHP 项目的 `build/embed.sh` 或
