@@ -4,12 +4,13 @@ import (
 	"context"
 	"net"
 	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
 	"go.uber.org/zap"
-
 )
 
 // TestManagedProcess drives the supervisor against the bundled fake responder,
@@ -85,7 +86,7 @@ func TestRealRuntime(t *testing.T) {
 func fakefpmBinary(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
-	out := dir + "/fakefpm"
+	out := filepath.Join(dir, "fakefpm"+exeSuffix())
 	if _, err := exec.LookPath("go"); err != nil {
 		t.Skip("go toolchain not in PATH")
 	}
@@ -94,6 +95,16 @@ func fakefpmBinary(t *testing.T) string {
 		t.Fatalf("building fakefpm: %v\n%s", err, msg)
 	}
 	return out
+}
+
+// exeSuffix is ".exe" on Windows and empty elsewhere; a bare "fakefpm" is not
+// an executable there, which is exactly how this test failed on the Windows
+// runner before.
+func exeSuffix() string {
+	if runtime.GOOS == "windows" {
+		return ".exe"
+	}
+	return ""
 }
 
 func jhpFPMCommand() string {

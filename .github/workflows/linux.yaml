@@ -50,6 +50,11 @@ jobs:
           go build -o build/bin/frankenjhp ./cmd/frankenjhp
           go build -o build/bin/fakefpm ./cmd/fakefpm
 
+      - name: build (embedded engine, cgo)
+        # Compiles the dlopen() bridge so it cannot rot: no library is needed
+        # at build time, libjhp.so is only opened at run time.
+        run: CGO_ENABLED=1 go build -tags jhp_embed ./...
+
       - name: vet
         run: go vet ./...
 

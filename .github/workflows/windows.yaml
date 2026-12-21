@@ -50,6 +50,16 @@ jobs:
           go build -trimpath -ldflags "-s -w" -o build\bin\windows-amd64\fakefpm.exe ./cmd/fakefpm
           if ($LASTEXITCODE -ne 0) { throw "go build fakefpm failed" }
 
+      - name: build (embedded engine, cgo)
+        shell: pwsh
+        # Compiles the LoadLibrary() bridge; libjhp.dll is only needed at run
+        # time, so this is a pure compile check that keeps the cgo path honest.
+        run: |
+          $ErrorActionPreference = "Stop"
+          $env:CGO_ENABLED = "1"
+          go build -tags jhp_embed ./...
+          if ($LASTEXITCODE -ne 0) { throw "go build -tags jhp_embed failed" }
+
       - name: vet
         shell: pwsh
         run: go vet ./...

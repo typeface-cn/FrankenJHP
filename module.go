@@ -101,11 +101,11 @@ type FrankenJHP struct {
 	address string
 
 	// Embedded engine (libjhp inside this process).
-	runner       embed.Runner
-	runnerStart  sync.Once
+	runner        embed.Runner
+	runnerStart   sync.Once
 	runnerPending bool
 	runnerErr     error
-	runnerRoot   string
+	runnerRoot    string
 
 	stopWatch chan struct{}
 	// watchStart guards lazy watcher startup (the site root may only be known

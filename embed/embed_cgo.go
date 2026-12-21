@@ -8,9 +8,15 @@ package embed
 #cgo linux LDFLAGS: -ldl
 #cgo darwin LDFLAGS: -ldl
 
-#include <dlfcn.h>
 #include <stddef.h>
+#include <stdio.h>
 #include <stdlib.h>
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
 
 typedef struct jhp_engine jhp_engine;
 
@@ -29,9 +35,32 @@ typedef void (*jhp_free_engine_fn)(jhp_engine*);
 typedef void (*jhp_free_result_fn)(jhp_result*);
 typedef const char* (*jhp_version_fn)(void);
 
+// Both platforms go through the same three entry points so the Go side never
+// has to know which loader it is talking to.
+#ifdef _WIN32
+static void* jhp_dlopen(const char* path) { return (void*)LoadLibraryA(path); }
+static void* jhp_dlsym(void* handle, const char* name) {
+	return (void*)GetProcAddress((HMODULE)handle, name);
+}
+static char* jhp_last_error(void) {
+	// Only consulted when LoadLibrary/GetProcAddress failed, i.e. once at
+	// start-up, so a single buffer is enough.
+	static char buffer[512];
+	DWORD code = GetLastError();
+	buffer[0] = 0;
+	if (code == 0) return buffer;
+	if (!FormatMessageA(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+	                    NULL, code, MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
+	                    buffer, (DWORD)sizeof(buffer), NULL)) {
+		snprintf(buffer, sizeof(buffer), "Windows error %lu", (unsigned long)code);
+	}
+	return buffer;
+}
+#else
 static void* jhp_dlopen(const char* path) { return dlopen(path, RTLD_NOW | RTLD_GLOBAL); }
 static void* jhp_dlsym(void* handle, const char* name) { return dlsym(handle, name); }
 static char* jhp_last_error(void) { return dlerror(); }
+#endif
 
 static jhp_engine* jhp_call_new(void* fn, const char* options, char* err, size_t err_len) {
 	return ((jhp_new_fn)fn)(options, err, err_len);
