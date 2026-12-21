@@ -50,6 +50,10 @@ pwsh scripts/smoke.ps1 -Embedded -LibJhp ..\jhp\dist\win64\libjhp.dll
 它会从启动日志里取出 `workers` 与 `threads` 两份清单，断言数量一致且线程号互不重复，
 再发 12 个并行请求全部要求 200 —— 也就是「N 个 worker 真的是 N 条线程，并且能同时干活」。
 
+改 workflow 之前先跑一次 `python3 scripts/check-workflows.py`：`name:` 这类 plain
+scalar 里只要出现 `": "`（比如 `smoke test (real JHP runtime: fpm + in-process)`），
+YAML 就把它当嵌套映射，GitHub 直接判整份文件语法错，而编辑器里看不出任何异常。
+
 ## 快速开始
 
 前置：Go 1.24+。内嵌模式还要求 `libjhp`（JHP 项目的 `build/embed.sh` 或

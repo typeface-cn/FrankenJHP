@@ -90,7 +90,7 @@ jobs:
       # jhp-fpm process (FastCGI), and as libjhp inside this process. The second
       # is the only place Windows sees the pinning design — num_workers OS
       # threads, one isolate each — actually serving concurrent requests.
-      - name: smoke test (real JHP runtime: fpm + in-process)
+      - name: "smoke test (real JHP runtime: fpm + in-process)"
         shell: pwsh
         env:
           JHP_ZIP: ${{ inputs.jhp_win64_zip_url }}

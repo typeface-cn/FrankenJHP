@@ -24,6 +24,15 @@ All notable changes to FrankenJHP are recorded here. The format follows
   现在用一份 JHP win64 包跑两遍冒烟（fpm + 进程内），普通 push 会从 JHP 最新 release
   取包，取不到就跳过而不是失败。
 
+### 修正
+
+- `windows.yaml` 的 step 名 `smoke test (real JHP runtime: fpm + in-process)` 里带
+  `": "`，YAML 会把它读成嵌套映射，整份 workflow 判语法错（GitHub 报 line 93）。
+  改成加引号的标量。
+- 新增 `scripts/check-workflows.py`：用真 YAML 解析器检查 workflow，逐条列出 step，
+  解析失败时打印行列并以非 0 退出。上一个版本的「校验」把 stderr 吞了，误报成了
+  pyyaml 缺失，才有这次失败。
+
 ## 0.1.2 — 2026-12-21
 
 Windows 上的加载路径更硬：`libjhp.dll` 的依赖解析不再只靠宿主进程的 PATH。
