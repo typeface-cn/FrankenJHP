@@ -119,6 +119,80 @@ try {
     $fail = 1
 }
 
+# Path traversal: send the raw request over a socket so .NET does not
+# normalise the dots away, and match win.ini's section header literally.
+# (`-like "*[fonts]*"` was wrong twice: [] is a wildcard set in PowerShell, and
+# Invoke-WebRequest collapses "../" before the request leaves the client.)
+$raw = ""
+try {
+    $client = [System.Net.Sockets.TcpClient]::new("127.0.0.1", $Port)
+    $stream = $client.GetStream()
+    $bytes = [System.Text.Encoding]::ASCII.GetBytes(
+        "GET /../../../../Windows/win.ini HTTP/1.1`r`nHost: 127.0.0.1:$Port`r`nConnection: close`r`n`r`n")
+    $stream.Write($bytes, 0, $bytes.Length)
+    $stream.Flush()
+    $reader = [System.IO.StreamReader]::new($stream)
+    $raw = $reader.ReadToEnd()
+    $reader.Dispose()
+    $stream.Dispose()
+    $client.Dispose()
+} catch {
+    $raw = ""
+}
+if ($raw -match '(?i)\[fonts\]') {
+    Write-Host "FAIL traversal: served win.ini"
+    $fail = 1
+} else {
+    Write-Host "ok   traversal blocked"
+}
+
+Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
+    throw "server did not become ready"
+}
+
+$fail = 0
+function Check([string]$label, [int]$want, [string]$url, [string]$needle = "") {
+    try {
+        $res = Invoke-WebRequest -Uri $url -UseBasicParsing -TimeoutSec 10
+        $code = [int]$res.StatusCode
+        $body = $res.Content
+    } catch {
+        $code = if ($_.Exception.Response) { [int]$_.Exception.Response.StatusCode } else { 0 }
+        $body = ""
+    }
+    if ($code -ne $want) {
+        Write-Host "FAIL $label : status $code, want $want ($url)"
+        $script:fail = 1
+        return
+    }
+    if ($needle -and ($body -notlike "*$needle*")) {
+        Write-Host "FAIL $label : body missing '$needle'"
+        Write-Host ($body.Substring(0, [Math]::Min(200, $body.Length)))
+        $script:fail = 1
+        return
+    }
+    Write-Host "ok   $label ($code)"
+}
+
+if ($JhpFpm) {
+    Check "template renders" 200 "$base/?name=win" "Hello, win!"
+    Check "extension stripped" 200 "$base/about" "About"
+} else {
+    Check "template via runtime" 200 "$base/" "fake-fpm /index.jhp"
+    Check "extension stripped" 200 "$base/about" "fake-fpm /about.jhp"
+}
+Check "static asset" 200 "$base/app.css"
+Check "nested asset" 200 "$base/assets/app.js"
+Check "front controller" 200 "$base/deep/link"
+
+try {
+    $post = Invoke-WebRequest -Uri "$base/" -Method Post -Body @{ a = 1 } -UseBasicParsing -TimeoutSec 10
+    if ([int]$post.StatusCode -eq 200) { Write-Host "ok   POST (200)" } else { Write-Host "FAIL POST: $($post.StatusCode)"; $fail = 1 }
+} catch {
+    Write-Host "FAIL POST: $($_.Exception.Message)"
+    $fail = 1
+}
+
 # Path traversal: the response must not be /etc/passwd (or anything outside root).
 try {
     $trav = Invoke-WebRequest -Uri "$base/../../../../Windows/win.ini" -UseBasicParsing -TimeoutSec 10

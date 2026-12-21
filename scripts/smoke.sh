@@ -146,7 +146,7 @@ code=$(curl -sS -o /dev/null -w '%{http_code}' -X POST -d 'a=1' "$base/")
 [ "$code" = "200" ] && echo "ok   POST ($code)" || { echo "FAIL POST: $code" >&2; fail=1; }
 
 code=$(curl -sS --path-as-is -o "$work/trav.out" -w '%{http_code}' "$base/../../../etc/passwd")
-if grep -q "root:" "$work/trav.out"; then
+if grep -qE '^root:[^:]*:0:0:' "$work/trav.out"; then
 	echo "FAIL traversal: served /etc/passwd" >&2
 	fail=1
 else
