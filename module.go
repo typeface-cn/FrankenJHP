@@ -166,6 +166,17 @@ func (f *FrankenJHP) Provision(ctx caddy.Context) error {
 	default:
 		return fmt.Errorf("engine must be auto, embedded or fpm, not %q", f.Engine)
 	}
+	// `embedded` is a promise about this process, `auto` is a preference.
+	// A binary without the cgo bridge can never dlopen libjhp, so saying
+	// "embedded" must fail loudly instead of quietly supervising jhp-fpm and
+	// then blaming a missing jhp-fpm binary on PATH.
+	if f.Engine == "embedded" && !embed.Available() {
+		return fmt.Errorf("engine embedded: this frankenjhp was built without -tags jhp_embed, so libjhp can never be loaded; rebuild with -tags jhp_embed, or use engine fpm/auto")
+	}
+	if f.Engine == "auto" && !embed.Available() {
+		f.logger.Info("embedded engine is not compiled into this binary; falling back to supervised jhp-fpm",
+			zap.String("hint", "rebuild with -tags jhp_embed for in-process workers"))
+	}
 
 	if f.Engine != "fpm" && embed.Available() {
 		if docRoot == "" {

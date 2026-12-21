@@ -77,7 +77,18 @@ jobs:
           JHP_FPM="node /tmp/jhp/bin/jhp-fpm" scripts/smoke.sh
 
       - name: pack release
-        run: NO_PACKAGE=0 ./build/linux.sh amd64 arm64
+        # The shipping binary must carry the dlopen() bridge. A build tag leaves
+        # no trace at run time, so assert it from the packed tarball itself
+        # instead of trusting build/linux.sh.
+        run: |
+          NO_PACKAGE=0 ./build/linux.sh amd64 arm64
+          version=$(sed -n 's/^[[:space:]]*Version[[:space:]]*=[[:space:]]*"\(.*\)"/\1/p' module.go | head -1)
+          rm -rf /tmp/packed && mkdir -p /tmp/packed
+          tar -xzf "dist/frankenjhp-${version}-linux-amd64.tar.gz" -C /tmp/packed
+          ls -l "/tmp/packed/frankenjhp-${version}-linux-amd64"
+          out=$("/tmp/packed/frankenjhp-${version}-linux-amd64/frankenjhp" version)
+          echo "$out"
+          echo "$out" | grep -q "embed support: yes" || { echo "shipped linux/amd64 binary has no jhp_embed bridge"; exit 1; }
 
       - name: report sizes
         run: |

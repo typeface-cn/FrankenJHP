@@ -24,6 +24,19 @@ All notable changes to FrankenJHP are recorded here. The format follows
   现在用一份 JHP win64 包跑两遍冒烟（fpm + 进程内），普通 push 会从 JHP 最新 release
   取包，取不到就跳过而不是失败。
 
+### 变更
+
+- **发布构建默认带 `-tags jhp_embed`**：`build/linux.sh` 的 `EMBED` 默认 1（`EMBED=0` 关），
+  `build/windows.ps1` 默认开 cgo（`-NoEmbed` 关，`-Embed` 保留为空操作）。之前两个脚本
+  都得显式开关，于是 CI 发出去的 zip 里 `embed` 是 stub，`engine auto` 永远走 fpm。
+- 压缩包现在同时带 `libjhp.*` 与 `jhp-embed.cjs`（之前在树里找不到库时只拷 exe，包里
+  缺 bundle）。
+- 跨架构（`build/linux.sh amd64 arm64` 的 arm64）自动退回纯 Go 构建并打 note。
+- `frankenjhp version` 增加一行 `embed support: yes|no`，CI 的 pack release 步骤解开压缩包
+  断言这一行 —— build tag 运行时没有痕迹，只能问二进制自己。
+- `engine embedded` 在没编 cgo 的二进制上不再静默降级成 fpm（之前会去报"找不到 jhp-fpm"），
+  provision 阶段直接给出 rebuild 提示；`engine auto` 才允许降级并 warn。
+
 ### 修正
 
 - `windows.yaml` 的 step 名 `smoke test (real JHP runtime: fpm + in-process)` 里带

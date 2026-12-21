@@ -147,7 +147,21 @@ jobs:
 
       - name: pack release
         shell: pwsh
-        run: pwsh -NoProfile -File build/windows.ps1 -Arch amd64
+        # Same rule as Linux: unpack the zip and ask the binary itself whether it
+        # has the bridge, because the build tag is not recorded anywhere else.
+        run: |
+          $ErrorActionPreference = "Stop"
+          pwsh -NoProfile -File build/windows.ps1 -Arch amd64
+          if ($LASTEXITCODE -ne 0) { throw "build/windows.ps1 failed" }
+          $version = (Select-String -Path module.go -Pattern '^\s*Version\s*=\s*"(.*)"').Matches[0].Groups[1].Value
+          $stage = Join-Path $env:RUNNER_TEMP "packed"
+          if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+          Expand-Archive -Path "dist\frankenjhp-$version-windows-amd64.zip" -DestinationPath $stage
+          Get-ChildItem (Join-Path $stage "frankenjhp-$version-windows-amd64") | Format-Table Name, Length
+          $exe = Join-Path $stage "frankenjhp-$version-windows-amd64\frankenjhp.exe"
+          $out = & $exe version 2>&1 | Out-String
+          Write-Host $out
+          if ($out -notmatch "embed support: yes") { throw "shipped windows/amd64 binary has no jhp_embed bridge" }
 
       - name: report sizes
         shell: pwsh

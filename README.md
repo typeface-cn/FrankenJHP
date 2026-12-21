@@ -32,9 +32,13 @@ frankenjhp run --config Caddyfile --adapter caddyfile
 
 两处必须知道的差别：
 
-1. **构建开关**。`libjhp` 是可选的：不带 `-tags jhp_embed` 编出来的 `frankenjhp` 就是 0.1.0
-   的行为（托管 `jhp-fpm`）。带 `-tags jhp_embed` 才会把 cgo 的 `dlopen` 路径编进去，运行时
-   还要能找到 `libjhp.dll` / `libjhp.so`（见下文"运行时查找顺序"）。
+1. **构建开关**。**发布包默认带 cgo 桥**：`build/linux.sh` 与 `build/windows.ps1`
+   不传参数就编 `-tags jhp_embed`，运行时再 `dlopen` `libjhp.dll` / `libjhp.so`
+   （见下文"运行时查找顺序"）。`EMBED=0` / `-NoEmbed` 是给没有 C/C++ 工具链的机器的
+   退路，编出来的就是 0.1.0 的行为（纯托管 `jhp-fpm`）。裸 `go build ./...` 仍然不带
+   tag，所以没有工具链也能编译整个仓库、跑测试。装的是哪种，`frankenjhp version`
+   会直接说出来（`embed support: yes|no`）—— build tag 在运行时没有任何痕迹，只能让
+   二进制自己报。
 2. **worker 隔离粒度**。和 FrankenPHP 一样：一个 worker 就是一条 OS 线程
    （`runtime.LockOSThread()`，isolate 的创建/执行/销毁都在该线程上），线程里跑一个 isolate，
    每个请求拿到一个干净的 realm —— 模板里 `globalThis.x = …` 只活到本次请求结束。所以请求
@@ -62,6 +66,8 @@ YAML 就把它当嵌套映射，GitHub 直接判整份文件语法错，而编�
 ```bash
 # 1. 构建（内嵌模式产出约 65 MB 的单文件二进制）
 go build -tags jhp_embed -o frankenjhp ./cmd/frankenjhp
+#    或者直接铺垫好的发行包（默认就带内嵌能力，连 libjhp 一起打进压缩包）
+./build/linux.sh && ls dist/
 
 # 2. 起站点（示例配置监听 :30000，站点目录 examples/public）
 ./frankenjhp run --config examples/Caddyfile --adapter caddyfile
@@ -82,7 +88,7 @@ curl http://127.0.0.1:30000/
 	root * ./examples/public
 
 	jhp_server {
-		engine auto                      # 有 libjhp 就内嵌，否则退回托管 jhp-fpm
+		engine auto                      # 能内嵌就内嵌；否则退回托管 jhp-fpm
 		app_root ../jhp                  # 内嵌引擎找 ext/ 与 jhp-embed.cjs 的地方
 		workers 2                        # 两个 isolate
 		watch
@@ -151,7 +157,8 @@ Caddy handler ──> f.runner.Exec(req)
 3. 同目录的 `ext/` 下同名文件
 4. 交给系统动态加载器（Linux 看 `ld.so.conf`/`LD_LIBRARY_PATH`，Windows 看 `PATH`）
 
-找不到库时：`engine auto` 退回托管 `jhp-fpm` 并 warn；`engine embedded` 直接报错，
+找不到库时：`engine auto` 退回托管 `jhp-fpm` 并 warn；`engine embedded` 直接报错
+（二进制本身没编 cgo 时也一样：provision 阶段就失败，指明要 `-tags jhp_embed`），
 不会静默降级。
 
 ### 语义
@@ -170,8 +177,9 @@ Caddy handler ──> f.runner.Exec(req)
   也不需要 `jhp-fpm`/`fastcgi_pass`；`SAPI` 报 `embed`，`X-Powered-By` 报 `JHP/<ver>`。
 - **引擎常驻**：`workers N` 在启动时就开 N 条线程、N 个 isolate，之后复用；启动日志的
   `threads` 字段就是这 N 条线程的 OS 线程号。
-- **可降级**：二进制没编 cgo、或找不到 `libjhp` 时，`engine auto` 自动退回托管 `jhp-fpm`，
-  日志里一条 warn 说明原因。
+- **可降级**：`engine auto` 在二进制没编 cgo、或找不到 `libjhp` 时退回托管 `jhp-fpm`，
+  日志里一条 info/warn 说明原因；但 `engine embedded` 不会降级 —— 没能力就在 provision
+  阶段失败，并告诉你要用 `-tags jhp_embed` 重建。
 - **扩展名剥离**：`/about` → `about.jhp`；`/blog/post` → `blog/post.jhp`。
 - **目录索引**：`/` → `index.jhp`，其次 `index.html`。
 - **前端控制器**：没命中任何文件时回退到根 `index.jhp`，路由交给模板自己。
@@ -210,7 +218,7 @@ unix socket，`workers 2` 会自动走 `127.0.0.1:<随机端口>`；此时 `fran
 ## 构建与测试
 
 ```bash
-go build -o frankenjhp ./cmd/frankenjhp              # 纯 Go 构建（托管 fpm 模式）
+go build -o frankenjhp ./cmd/frankenjhp              # 纯 Go 构建（托管 fpm 模式，无工具链也能编）
 go build -tags jhp_embed -o frankenjhp ./cmd/frankenjhp  # 内嵌模式（需 cgo 工具链）
 go vet ./...                                          # 静态检查
 go test ./...                                         # 单元/集成测试（无 JHP 也能跑：用内置假后端）
@@ -218,8 +226,11 @@ scripts/smoke.sh                                      # 端到端冒烟（engine
 scripts/smoke.sh --embedded                           # 端到端冒烟（需要 libjhp.so）
 ```
 
-也可以用 `EMBED=1 build/linux.sh`（Linux）或 `pwsh build/windows.ps1 -Embed`（Windows）
-出带引擎的发行包 —— 脚本会把 `libjhp.*` 一起放进压缩包。
+`build/linux.sh`（Linux）与 `build/windows.ps1`（Windows）**默认**就编内嵌版并把
+`libjhp.*`、`jhp-embed.cjs` 一起放进压缩包；`EMBED=0` / `-NoEmbed` 关掉 cgo，
+`JHP_EMBED_LIBRARY` 可在运行时指向别处的库。跨架构（如 `build/linux.sh amd64 arm64`
+里的 `arm64`）会自动退回纯 Go 构建并打一行 note —— cgo 交叉编译需要目标架构的 C++
+工具链和目标架构的 `libjhp.so`，两者都不在包里。
 
 CI 见 `.github/workflows/linux.yaml`（构建 + 测试 + 冒烟 + 产物）与
 `.github/workflows/windows.yaml`（`frankenjhp.exe` + 模块注册检查；如需端到端，把 JHP 的

@@ -15,6 +15,7 @@ import (
 	_ "github.com/caddyserver/caddy/v2/modules/standard"
 
 	"github.com/typeface-cn/frankenjhp"
+	"github.com/typeface-cn/frankenjhp/embed"
 )
 
 func main() {
@@ -24,6 +25,15 @@ func main() {
 	case len(args) == 2 && (args[1] == "version" || args[1] == "-v" || args[1] == "--version"):
 		caddyVersion, _ := caddy.Version()
 		fmt.Printf("frankenjhp %s (caddy %s)\n", frankenjhp.Version, caddyVersion)
+		// Say out loud whether this binary was compiled with the dlopen()
+		// bridge: a build tag is invisible at run time, and "engine embedded"
+		// silently falling back to the supervised runtime is exactly the
+		// confusion this line prevents.
+		if embed.Available() {
+			fmt.Println("embed support: yes (-tags jhp_embed, libjhp dlopen()ed at run time)")
+		} else {
+			fmt.Println("embed support: no (built without -tags jhp_embed; engine auto = supervised jhp-fpm)")
+		}
 		return
 	}
 	caddycmd.Main()

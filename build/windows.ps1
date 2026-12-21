@@ -3,20 +3,30 @@
 #   pwsh build/windows.ps1                     # dist\frankenjhp-<v>-windows-amd64.zip
 #   pwsh build/windows.ps1 -Arch amd64,arm64
 #   pwsh build/windows.ps1 -NoPackage
-#   pwsh build/windows.ps1 -Embed               # cgo build that dlopen()s libjhp.dll
+#   pwsh build/windows.ps1 -NoEmbed              # plain Go build, fpm only
 #
-# The zip is just the server binary plus docs: the JHP runtime it supervises
-# ships separately (jhp-fpm.exe + jhp8ts.dll + jhp-runtime.cjs), so the same
-# frankenjhp.exe works with any JHP build.
+# The cgo bridge is compiled in by default: libjhp.dll is LoadLibrary()ed inside
+# the Caddy process, so frankenjhp.exe carries the in-process engine and the
+# server still supervises jhp-fpm as a fallback. -NoEmbed is for machines with
+# no C/C++ toolchain (mingw-w64 or MSVC); such a binary reports
+# "embed support: no" from `frankenjhp version`.
+#
+# The zip holds the server binary, docs and — when built with the bridge — the
+# libjhp.dll / jhp-embed.cjs found next to this tree. The JHP runtime itself
+# (jhp8ts.dll, jhp-runtime.cjs) ships in the JHP release and is picked up from
+# the app root at run time.
 
 [CmdletBinding()]
 param(
     [string[]]$Arch = @("amd64"),
     [switch]$NoPackage,
-    # Embeds the JHP engine: needs a C/C++ toolchain (mingw-w64 or MSVC) because
-    # the cgo bridge is compiled in. libjhp.dll must sit next to frankenjhp.exe.
-    [switch]$Embed
+    # Kept for old invocations: the bridge is now on by default, so this is a
+    # no-op and -NoEmbed is the way to turn it off.
+    [switch]$Embed,
+    [switch]$NoEmbed
 )
+
+$withEmbed = -not $NoEmbed
 
 $ErrorActionPreference = "Stop"
 Set-Location (Join-Path $PSScriptRoot "..")
@@ -34,7 +44,7 @@ foreach ($a in $Arch) {
 
     $env:GOOS = "windows"
     $env:GOARCH = $a
-    if ($Embed) {
+    if ($withEmbed) {
         $env:CGO_ENABLED = "1"
         $env:CC = if ($env:CC) { $env:CC } else { "gcc" }
         $env:CXX = if ($env:CXX) { $env:CXX } else { "g++" }
@@ -54,7 +64,7 @@ foreach ($a in $Arch) {
 
     Copy-Item (Join-Path $out "frankenjhp.exe") $dir
     Copy-Item "README.md" $dir
-    if ($Embed) {
+    if ($withEmbed) {
         foreach ($lib in @("libjhp.dll", "..\jhp\dist\win64\libjhp.dll")) {
             if (Test-Path $lib) { Copy-Item $lib $dir; break }
         }
