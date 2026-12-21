@@ -4,6 +4,22 @@ All notable changes to FrankenJHP are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), versions use
 [semantic versioning](https://semver.org/).
 
+## 0.1.3 — 2026-12-21
+
+内嵌引擎的 worker 真正变成线程，请求上下文真正独立：
+
+- **一个 worker 一个 OS 线程**。worker 在自己的 goroutine 里 `runtime.LockOSThread()`，
+  isolate 的创建、每次 `exec`、销毁都发生在同一条线程上。之前 engine 在任一 goroutine
+  里直调，Go 调度器可以把同一次请求的前后两半放到不同线程，而 V8 isolate 是线程亲和的。
+- **每请求一个 realm**。JHP 侧 `Runtime` 现在各自持有一个 `vm.createContext()` 出的
+  realm，模板里的 `globalThis.x = …` 只活到本次请求结束；编译缓存仍跨请求共享，命中时
+  只把生成的函数体重绑到本请求的 realm（`compiled.bind(context)`）。
+- `workers` 默认值从 1 改为 `runtime.NumCPU()`，与 FrankenPHP 的 num_workers 一致。
+- `EnginePool.Threads()` 报告每个 worker 的 OS 线程号，启动日志里带 `threads` 字段，
+  `scripts/smoke.sh --embedded` 断言「线程数 == worker 数」。
+- `embed/pool_test.go`：worker 数等于线程数、40 个并发请求全对、单 worker 连跑三次
+  请求 `globalThis` 不串、Close 后拒绝新请求。
+
 ## 0.1.2 — 2026-12-21
 
 Windows 上的加载路径更硬：`libjhp.dll` 的依赖解析不再只靠宿主进程的 PATH。

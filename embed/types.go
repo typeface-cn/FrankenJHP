@@ -18,6 +18,10 @@ var ErrUnsupported = errors.New(
 	"this FrankerJHP build has no JHP embedding: rebuild with `-tags jhp_embed` " +
 		"against libjhp, or use the FastCGI backend (`engine fpm`)")
 
+// ErrClosed means the pool was shut down while a request was waiting for a
+// worker.
+var ErrClosed = errors.New("embedded JHP engine pool is closed")
+
 // Options configures the pool.
 type Options struct {
 	Root    string            // document root

@@ -16,6 +16,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -31,7 +32,7 @@ import (
 
 // Version is reported as SERVER_SOFTWARE and by `frankenjhp version`.
 const (
-	Version  = "0.1.2"
+	Version  = "0.1.3"
 	varsRoot = "{http.vars.root}"
 )
 
@@ -150,7 +151,8 @@ func (f *FrankenJHP) Provision(ctx caddy.Context) error {
 		f.Index = []string{"index.jhp", "index.html"}
 	}
 	if f.Workers <= 0 {
-		f.Workers = 1
+		// FrankenPHP sizes its worker pool from the CPU count; so does this.
+		f.Workers = runtime.NumCPU()
 	}
 	if f.MaxBody <= 0 {
 		f.MaxBody = 8 << 20
@@ -380,10 +382,15 @@ func (f *FrankenJHP) startRunner(root string) error {
 	}
 	f.runner = runner
 	f.runnerRoot = root
-	f.logger.Info("embedded JHP engine ready",
+	fields := []zap.Field{
 		zap.String("engine", runner.Version()),
 		zap.Int("workers", runner.Size()),
-		zap.String("root", root))
+		zap.String("root", root),
+	}
+	if threads, ok := runner.(interface{ Threads() []uint64 }); ok {
+		fields = append(fields, zap.Uint64s("threads", threads.Threads()))
+	}
+	f.logger.Info("embedded JHP engine ready", fields...)
 	return nil
 }
 

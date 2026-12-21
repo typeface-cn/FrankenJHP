@@ -35,9 +35,10 @@ frankenjhp run --config Caddyfile --adapter caddyfile
 1. **构建开关**。`libjhp` 是可选的：不带 `-tags jhp_embed` 编出来的 `frankenjhp` 就是 0.1.0
    的行为（托管 `jhp-fpm`）。带 `-tags jhp_embed` 才会把 cgo 的 `dlopen` 路径编进去，运行时
    还要能找到 `libjhp.dll` / `libjhp.so`（见下文"运行时查找顺序"）。
-2. **worker 隔离粒度**。FrankenPHP 的 worker 是线程 + 独立 PHP 请求上下文；这里每个 isolate
-   有自己的 V8 heap 和 `globalThis`，所以模板之间不共享 JS 全局变量（和 `jhp-fpm --workers N`
-   的语义一致），共享的是进程与文件系统。
+2. **worker 隔离粒度**。和 FrankenPHP 一样：一个 worker 就是一条 OS 线程
+   （`runtime.LockOSThread()`，isolate 的创建/执行/销毁都在该线程上），线程里跑一个 isolate，
+   每个请求拿到一个干净的 realm —— 模板里 `globalThis.x = …` 只活到本次请求结束。所以请求
+   之间不共享 JS 全局，共享的只有进程与文件系统，和 `jhp-fpm --workers N` 的语义一致。
 
 ## 快速开始
 
@@ -94,7 +95,7 @@ curl http://127.0.0.1:30000/
 | `index <name…>` | `index.jhp index.html` | 目录索引与前端控制器 fallback 的候选文件 |
 | `binary <cmd…>` | `jhp-fpm` | 仅 `engine fpm` 生效：启动运行时的命令，例如 `binary node ../jhp/bin/jhp-fpm` |
 | `fpm <addr>` | 自动 | 连接**已在运行**的 FastCGI 服务（`127.0.0.1:9000`、`unix:/run/jhp.sock`），此时不托管子进程 |
-| `workers <n>` | `1` | 内嵌引擎是 isolate 数量；`engine fpm` 时是 `jhp-fpm --workers`（`>1` 自动改用 TCP 端点） |
+| `workers <n>` | `NumCPU` | 内嵌引擎是 worker 线程（= isolate）数量；`engine fpm` 时是 `jhp-fpm --workers`（`>1` 自动改用 TCP 端点） |
 | `ini <path>` | – | 传给 `jhp-fpm --config` |
 | `env KEY=VALUE` | – | 追加子进程环境变量，可重复 |
 | `watch` | 关 | 轮询站点目录（`.jhp`/`.ini`/`.html`），改动后重启运行时 |
@@ -143,16 +144,18 @@ Caddy handler ──> f.runner.Exec(req)
 
 - `SAPI` 是 `embed`，`SERVER_SOFTWARE` 是 `frankenjhp/<version>`，`X-Powered-By` 是
   `JHP/<version>` —— 模板里可以用它们判断自己跑在哪种宿主上。
-- 每个请求都是干净的请求上下文（`$_GET`/`$_POST`/`$_SERVER` 重新构建），和 `jhp-fpm` 一致。
-- 一个 isolate 同时只跑一个请求（同步 ABI），并发由 `workers` 个 isolate 承担；
-  `exec` 侧超时 60 秒，`init` 侧 30 秒。
+- 每个请求都是干净的请求上下文：`$_GET`/`$_POST`/`$_SERVER` 重新构建，模板自己的
+  `globalThis` 也重新开一个 realm，和 `jhp-fpm` 一致。
+- 一个 worker 一条线程、一个 isolate，同时只跑一个请求（同步 ABI）；并发由 `workers`
+  个 worker 承担，`workers` 默认 `NumCPU`。`exec` 侧超时 60 秒，`init` 侧 30 秒。
 
 ## 特性
 
 - **静态优先**：`.jhp` 以外的文件由 `file_server` 直出（Range / If-Modified-Since 由 Caddy 处理）。
 - **进程内执行**：`dial libjhp → 每 worker 一个 isolate → 请求直接回调`，没有子进程开销，
   也不需要 `jhp-fpm`/`fastcgi_pass`；`SAPI` 报 `embed`，`X-Powered-By` 报 `JHP/<ver>`。
-- **引擎常驻**：isolate 在首个请求时启动，之后复用；`workers N` 就是 N 个独立 V8 heap。
+- **引擎常驻**：`workers N` 在启动时就开 N 条线程、N 个 isolate，之后复用；启动日志的
+  `threads` 字段就是这 N 条线程的 OS 线程号。
 - **可降级**：二进制没编 cgo、或找不到 `libjhp` 时，`engine auto` 自动退回托管 `jhp-fpm`，
   日志里一条 warn 说明原因。
 - **扩展名剥离**：`/about` → `about.jhp`；`/blog/post` → `blog/post.jhp`。
@@ -164,7 +167,7 @@ Caddy handler ──> f.runner.Exec(req)
 - **端点自适应**：`workers > 1` 或 Windows 走 TCP 回环；其余走临时目录里的 unix socket
   —— 因为 Node 的 cluster 在 unix socket 上不共享监听（见 `process.go` 注释）。
 - **安全细节**：路径穿越防护（`within`）、hop-by-hop 头过滤、请求体上限、`SERVER_SOFTWARE`
-  如实报告 `frankenjhp/0.1.2`。
+  如实报告 `frankenjhp/0.1.3`。
 - **零 nginx**：不需要 `fastcgi_pass`、`fastcgi_param` 一长串模板，参数由 handler 直接生成。
 
 ## Windows

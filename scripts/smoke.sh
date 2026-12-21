@@ -126,6 +126,31 @@ check() { # check <label> <expected-status> <url> [substring]
 	echo "ok   $label ($code)"
 }
 
+if [ "$embedded" = "1" ]; then
+	# The workers really are OS threads: one per isolate, each pinned.
+	ready=$(grep -m1 'embedded JHP engine ready' "$work/server.log" 2>/dev/null || true)
+	if [ -z "$ready" ]; then
+		echo "FAIL workers: no 'embedded JHP engine ready' line" >&2
+		fail=1
+	else
+		workers=$(printf '%s' "$ready" | grep -o '"workers":[0-9]*' | cut -d: -f2)
+		list=$(printf '%s' "$ready" | grep -o '"threads":\[[0-9,]*\]' | cut -d: -f2)
+		threads=0
+		if [ -n "$list" ]; then
+			threads=$(printf '%s' "$list" | tr -d '[]' | tr ',' '\n' | grep -c '^[0-9]*$')
+		fi
+		if [ -z "$workers" ] || [ "$workers" -lt 1 ]; then
+			echo "FAIL workers: ready line has no worker count ($ready)" >&2
+			fail=1
+		elif [ "$threads" -ne "$workers" ]; then
+			echo "FAIL workers: $workers workers but $threads threads ($ready)" >&2
+			fail=1
+		else
+			echo "ok   workers are threads ($workers pinned OS threads)"
+		fi
+	fi
+fi
+
 base="http://127.0.0.1:$port"
 if [ "$embedded" = "1" ]; then
 	check "embedded render" 200 "$base/?name=smoke" "Hello, smoke!"
