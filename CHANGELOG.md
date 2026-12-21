@@ -4,6 +4,21 @@ All notable changes to FrankenJHP are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), versions use
 [semantic versioning](https://semver.org/).
 
+## 0.1.2 — 2026-12-21
+
+Windows 上的加载路径更硬：`libjhp.dll` 的依赖解析不再只靠宿主进程的 PATH。
+
+### Fixed
+
+- Windows 分支的 `jhp_dlopen` 先用 `LoadLibraryA`，失败（典型是 126 = 依赖缺失）
+  后改用 `LoadLibraryExA(..., LOAD_WITH_ALTERED_SEARCH_PATH)` 以库自身目录为
+  搜索基准重试，因此 `jhp8ts.dll` 与 `libjhp.dll` 同目录就能被找到，即使该目录
+  不在 PATH 上。两次都失败时保留信息量更大的错误码交给 `jhp_last_error`。
+- `scripts/smoke.ps1`：穿越检查原先用 `-like "*[fonts]*"`（`[]` 在 PowerShell
+  里是字符集通配，凡是含 f/o/n/t/s 的页面都会误报），且 `Invoke-WebRequest`
+  会在请求发出前把 `../` 规范化掉。改为 `TcpClient` 发送原始请求，再用
+  `-match '(?i)\[fonts\]'` 匹配字面量。
+
 ## 0.1.1 — 2026-12-21
 
 JHP now runs **inside** the Caddy process, the way FrankenPHP runs PHP — the

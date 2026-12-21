@@ -164,7 +164,7 @@ Caddy handler ──> f.runner.Exec(req)
 - **端点自适应**：`workers > 1` 或 Windows 走 TCP 回环；其余走临时目录里的 unix socket
   —— 因为 Node 的 cluster 在 unix socket 上不共享监听（见 `process.go` 注释）。
 - **安全细节**：路径穿越防护（`within`）、hop-by-hop 头过滤、请求体上限、`SERVER_SOFTWARE`
-  如实报告 `frankenjhp/0.1.1`。
+  如实报告 `frankenjhp/0.1.2`。
 - **零 nginx**：不需要 `fastcgi_pass`、`fastcgi_param` 一长串模板，参数由 handler 直接生成。
 
 ## Windows

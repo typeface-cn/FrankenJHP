@@ -31,7 +31,7 @@ import (
 
 // Version is reported as SERVER_SOFTWARE and by `frankenjhp version`.
 const (
-	Version  = "0.1.1"
+	Version  = "0.1.2"
 	varsRoot = "{http.vars.root}"
 )
 

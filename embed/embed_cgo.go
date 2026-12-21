@@ -38,7 +38,20 @@ typedef const char* (*jhp_version_fn)(void);
 // Both platforms go through the same three entry points so the Go side never
 // has to know which loader it is talking to.
 #ifdef _WIN32
-static void* jhp_dlopen(const char* path) { return (void*)LoadLibraryA(path); }
+static void* jhp_dlopen(const char* path) {
+	HMODULE handle = LoadLibraryA(path);
+	if (handle != NULL) return (void*)handle;
+	const DWORD plain = GetLastError();
+	// 126 means a dependency is missing, not the file. Retry with the library's
+	// own directory as the search base, so jhp8ts.dll is found beside
+	// libjhp.dll even when that directory is not on PATH.
+	handle = LoadLibraryExA(path, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+	if (handle == NULL) {
+		const DWORD altered = GetLastError();
+		SetLastError(altered != 0 ? altered : plain);
+	}
+	return (void*)handle;
+}
 static void* jhp_dlsym(void* handle, const char* name) {
 	return (void*)GetProcAddress((HMODULE)handle, name);
 }
