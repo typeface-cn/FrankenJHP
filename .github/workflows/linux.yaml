@@ -1,0 +1,96 @@
+name: linux
+
+# Builds, tests and packs FrankenJHP for Linux.
+#
+# The HTTP layer is exercised with the bundled fake FastCGI responder, so the
+# pipeline needs nothing but Go. Set `jhp_repo` (workflow_dispatch) to also run
+# the smoke test against a real JHP checkout, which needs Node 22.
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      jhp_repo:
+        description: "JHP repository URL to smoke-test against (leave empty to skip)"
+        required: false
+        default: ""
+      jhp_ref:
+        description: "Branch/tag of that JHP repository"
+        required: false
+        default: "main"
+
+permissions:
+  contents: write
+
+env:
+  GOFLAGS: -mod=mod
+
+jobs:
+  build:
+    name: build & test (linux/amd64, arm64)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: go version
+        run: go version
+
+      - name: build
+        run: |
+          go build ./...
+          go build -o build/bin/frankenjhp ./cmd/frankenjhp
+          go build -o build/bin/fakefpm ./cmd/fakefpm
+
+      - name: vet
+        run: go vet ./...
+
+      - name: unit & integration tests
+        run: go test -count=1 ./...
+
+      - name: smoke test (fake runtime)
+        run: scripts/smoke.sh
+
+      - name: smoke test (real JHP runtime)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.jhp_repo != '' }}
+        env:
+          JHP_REPO: ${{ inputs.jhp_repo }}
+          JHP_REF: ${{ inputs.jhp_ref }}
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "$JHP_REF" "$JHP_REPO" /tmp/jhp
+          node --version
+          ls /tmp/jhp/bin
+          JHP_FPM="node /tmp/jhp/bin/jhp-fpm" scripts/smoke.sh
+
+      - name: pack release
+        run: NO_PACKAGE=0 ./build/linux.sh amd64 arm64
+
+      - name: report sizes
+        run: |
+          ls -l build/bin/linux-*/frankenjhp dist/*.tar.gz
+          ./build/bin/linux-amd64/frankenjhp version
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frankenjhp-linux
+          path: |
+            dist/*.tar.gz
+            build/bin/linux-amd64/frankenjhp
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: publish release assets
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.tar.gz
+          generate_release_notes: true

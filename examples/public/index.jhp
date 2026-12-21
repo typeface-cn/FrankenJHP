@@ -1,0 +1,19 @@
+<?js
+$name = $_GET.name || 'world';
+$built = date('Y-m-d H:i:s');
+js?><!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>FrankenJHP</title>
+  <link rel="stylesheet" href="/app.css">
+  <script src="/assets/app.js" defer></script>
+</head>
+<body>
+  <h1>Hello, <?js= htmlspecialchars($name) ?>!</h1>
+  <p>Served by <code><?js= $_SERVER.SERVER_SOFTWARE ?? 'frankenjhp' ?></code> at <?js= $built ?>.</p>
+  <p>Runtime: JHP <?js= JHP_VERSION ?> · SAPI <code><?js= php_sapi_name() ?></code> · protocol <?js= $_SERVER.SERVER_PROTOCOL ?></p>
+  <p><a href="/about">About</a> · <a href="/missing">A missing page</a></p>
+</body>
+</html>
+

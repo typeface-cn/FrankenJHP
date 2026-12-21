@@ -1,0 +1,229 @@
+# FrankenJHP — JHP, the FrankenPHP way
+
+FrankenJHP 把 [JHP](../jhp)（`<?js … js?>` 模板引擎）包装成**一个二进制**的 Web 服务器：
+和 FrankenPHP 对 PHP 做的事情一样 —— Caddy 负责 HTTP/1.1、HTTP/2、HTTP/3、自动 HTTPS、
+压缩、日志，`.jhp` 模板交给**本进程内的** JHP 运行时执行。没有子进程，也没有 FastCGI：
+
+```
+浏览器 ──HTTP/1.1·2·3──> frankenjhp (Caddy) ──线程──> libjhp ──> V8 isolate ──> *.jhp
+```
+
+`libjhp` 是一个可 `dlopen` 的共享库（Windows `libjhp.dll`、Linux `libjhp.so`、macOS
+`libjhp.dylib`），里面静态链着 libnode（也就是 JHP 发行包里的 `jhp8ts.dll`）和 JHP 的编译器；
+宿主用 cgo 打开它，每个 worker 起一个 V8 isolate，请求在 isolate 的线程上跑，结果直接
+返回给 Caddy 的 handler。这和 FrankenPHP 把 PHP(ZTS) 塞进 Caddy 进程是同一套结构。
+
+一条命令、一个配置文件就能跑起一个 JHP 站点：
+
+```bash
+frankenjhp run --config Caddyfile --adapter caddyfile
+```
+
+## 与 FrankenPHP 的差异（先说清楚，避免误解）
+
+| | FrankenPHP | FrankenJHP |
+| --- | --- | --- |
+| 交付形态 | 单个 `frankenphp` 二进制，内嵌 Caddy + PHP(ZTS) | 单个 `frankenjhp` 二进制，内嵌 Caddy + libjhp（libnode/V8） |
+| 执行模型 | PHP 以 ZTS 线程跑在 Caddy 进程内，无 FastCGI | `dlopen("libjhp")` + cgo，每 worker 一个 V8 isolate，在 Caddy 进程内执行 |
+| worker 模式 | `php_server` + `num_workers` 复用常驻运行时 | `workers N` = N 个 isolate，请求轮转复用（引擎常驻，不重启动） |
+| 热重载 | 文件监视，改动后重载 worker | `watch`：轮询站点目录，改动后重建引擎实例 |
+| 兼容路径 | – | `engine fpm` 仍保留 0.1.0 的托管 `jhp-fpm` 子进程 + FastCGI |
+| 扩展 | `ext/*.so` 由 PHP 加载 | `ext/*` 由 libnode/JHP 加载，型号与 `jhp-fpm` 完全相同 |
+
+两处必须知道的差别：
+
+1. **构建开关**。`libjhp` 是可选的：不带 `-tags jhp_embed` 编出来的 `frankenjhp` 就是 0.1.0
+   的行为（托管 `jhp-fpm`）。带 `-tags jhp_embed` 才会把 cgo 的 `dlopen` 路径编进去，运行时
+   还要能找到 `libjhp.dll` / `libjhp.so`（见下文"运行时查找顺序"）。
+2. **worker 隔离粒度**。FrankenPHP 的 worker 是线程 + 独立 PHP 请求上下文；这里每个 isolate
+   有自己的 V8 heap 和 `globalThis`，所以模板之间不共享 JS 全局变量（和 `jhp-fpm --workers N`
+   的语义一致），共享的是进程与文件系统。
+
+## 快速开始
+
+前置：Go 1.24+。内嵌模式还要求 `libjhp`（JHP 项目的 `build/embed.sh` 或
+`build\windows\build-embed.ps1` 产出）；只跑托管模式则需要能启动的 `jhp-fpm`。
+
+```bash
+# 1. 构建（内嵌模式产出约 65 MB 的单文件二进制）
+go build -tags jhp_embed -o frankenjhp ./cmd/frankenjhp
+
+# 2. 起站点（示例配置监听 :30000，站点目录 examples/public）
+./frankenjhp run --config examples/Caddyfile --adapter caddyfile
+
+# 3. 访问
+curl http://127.0.0.1:30000/
+```
+
+示例站点的 Caddyfile：
+
+```caddyfile
+{
+	admin off
+	auto_https off
+}
+
+:30000 {
+	root * ./examples/public
+
+	jhp_server {
+		engine auto                      # 有 libjhp 就内嵌，否则退回托管 jhp-fpm
+		app_root ../jhp                  # 内嵌引擎找 ext/ 与 jhp-embed.cjs 的地方
+		workers 2                        # 两个 isolate
+		watch
+		early_hints
+		max_body 8M
+	}
+
+	encode zstd gzip
+	file_server
+}
+```
+
+## 指令
+
+`jhp_server` 是一个 Caddy handler directive，注册顺序在 `file_server` 之前（它拥有 `.jhp`
+和前端控制器 fallback，其余静态文件交给 `file_server`）。
+
+| 指令 | 默认 | 说明 |
+| --- | --- | --- |
+| `root <dir>` | 继承站点 `root` | 站点根目录；不写时沿用 Caddyfile 里 `root * <dir>` 的值 |
+| `engine <mode>` | `auto` | `auto`（有 libjhp 就内嵌，否则托管 fpm）/ `embedded`（强制内嵌，不可用即报错）/ `fpm`（强制子进程 + FastCGI） |
+| `app_root <dir>` | 二进制所在目录 | 内嵌引擎的运行目录：找 `ext/` 扩展、`jhp-embed.cjs` 包。指向 JHP 项目根或发行包目录即可 |
+| `bundle <file>` | `$app_root/dist/jhp-embed.cjs` | 内嵌引擎加载的 JS 包；发行包里就是 JHP 自带的那个 |
+| `index <name…>` | `index.jhp index.html` | 目录索引与前端控制器 fallback 的候选文件 |
+| `binary <cmd…>` | `jhp-fpm` | 仅 `engine fpm` 生效：启动运行时的命令，例如 `binary node ../jhp/bin/jhp-fpm` |
+| `fpm <addr>` | 自动 | 连接**已在运行**的 FastCGI 服务（`127.0.0.1:9000`、`unix:/run/jhp.sock`），此时不托管子进程 |
+| `workers <n>` | `1` | 内嵌引擎是 isolate 数量；`engine fpm` 时是 `jhp-fpm --workers`（`>1` 自动改用 TCP 端点） |
+| `ini <path>` | – | 传给 `jhp-fpm --config` |
+| `env KEY=VALUE` | – | 追加子进程环境变量，可重复 |
+| `watch` | 关 | 轮询站点目录（`.jhp`/`.ini`/`.html`），改动后重启运行时 |
+| `early_hints` | 关 | 对 HTML 响应发 103 Early Hints，预加载页面引用的同源 css/js |
+| `max_body <size>` | `32M` | 请求体上限，超出返回 413 |
+
+站点级还可以直接用 Caddy 自带的一切：`encode zstd gzip`、`tls`、`header`、`log`……
+
+## 内嵌引擎（libjhp）
+
+`engine embedded`（或 `auto` 且找到库）时，`.jhp` 在一个**本进程内的 V8 isolate** 里执行：
+
+```
+Caddy handler ──> f.runner.Exec(req)
+                    ├─ 选一个空闲 isolate（channel 做槽位）
+                    ├─ jhp_engine_exec(engine, request_json)
+                    │    └─ isolate 里跑 jhp-embed.cjs 的 handle()
+                    │         └─ 编译/执行模板 → {status, headers, body(base64)}
+                    └─ 头过滤后写回 ResponseWriter
+```
+
+### ABI
+
+`libjhp` 只导出 6 个 C 函数（`native/embed/jhp_embed.h`），宿主侧不碰任何 C++/V8 类型：
+
+| 符号 | 作用 |
+| --- | --- |
+| `jhp_engine_version()` | 返回 `JHP embed <ver>`，用于日志与健康检查 |
+| `jhp_engine_new(options_json, err, errlen)` | 建一个 isolate：初始化 libnode、建 `Environment`、加载 JS 包 |
+| `jhp_engine_ready(engine)` | 引擎是否可用 |
+| `jhp_engine_exec(engine, request_json, &result)` | 跑一个请求，返回状态/头/体 |
+| `jhp_result_free(&result)` | 释放 `exec` 的返回 |
+| `jhp_engine_free(engine)` | 关掉 isolate |
+
+### 运行时查找顺序
+
+1. `$JHP_EMBED_LIBRARY`（绝对路径，调试/多版本时用）
+2. `frankenjhp` 二进制同目录的 `libjhp.dll` / `libjhp.so` / `libjhp.dylib`
+3. 同目录的 `ext/` 下同名文件
+4. 交给系统动态加载器（Linux 看 `ld.so.conf`/`LD_LIBRARY_PATH`，Windows 看 `PATH`）
+
+找不到库时：`engine auto` 退回托管 `jhp-fpm` 并 warn；`engine embedded` 直接报错，
+不会静默降级。
+
+### 语义
+
+- `SAPI` 是 `embed`，`SERVER_SOFTWARE` 是 `frankenjhp/<version>`，`X-Powered-By` 是
+  `JHP/<version>` —— 模板里可以用它们判断自己跑在哪种宿主上。
+- 每个请求都是干净的请求上下文（`$_GET`/`$_POST`/`$_SERVER` 重新构建），和 `jhp-fpm` 一致。
+- 一个 isolate 同时只跑一个请求（同步 ABI），并发由 `workers` 个 isolate 承担；
+  `exec` 侧超时 60 秒，`init` 侧 30 秒。
+
+## 特性
+
+- **静态优先**：`.jhp` 以外的文件由 `file_server` 直出（Range / If-Modified-Since 由 Caddy 处理）。
+- **进程内执行**：`dial libjhp → 每 worker 一个 isolate → 请求直接回调`，没有子进程开销，
+  也不需要 `jhp-fpm`/`fastcgi_pass`；`SAPI` 报 `embed`，`X-Powered-By` 报 `JHP/<ver>`。
+- **引擎常驻**：isolate 在首个请求时启动，之后复用；`workers N` 就是 N 个独立 V8 heap。
+- **可降级**：二进制没编 cgo、或找不到 `libjhp` 时，`engine auto` 自动退回托管 `jhp-fpm`，
+  日志里一条 warn 说明原因。
+- **扩展名剥离**：`/about` → `about.jhp`；`/blog/post` → `blog/post.jhp`。
+- **目录索引**：`/` → `index.jhp`，其次 `index.html`。
+- **前端控制器**：没命中任何文件时回退到根 `index.jhp`，路由交给模板自己。
+- **103 Early Hints**：从响应体里抽 `<link href=*.css>`、`<script src=*.js>`，只取同源绝对路径，
+  最多 6 条，先发 103 再发 200 —— 浏览器可以提前抓资源。
+- **热重载**：`watch` 打开后，模板改动 → 重启运行时（不重启 Caddy），失败自动回滚保留旧运行时。
+- **端点自适应**：`workers > 1` 或 Windows 走 TCP 回环；其余走临时目录里的 unix socket
+  —— 因为 Node 的 cluster 在 unix socket 上不共享监听（见 `process.go` 注释）。
+- **安全细节**：路径穿越防护（`within`）、hop-by-hop 头过滤、请求体上限、`SERVER_SOFTWARE`
+  如实报告 `frankenjhp/0.1.1`。
+- **零 nginx**：不需要 `fastcgi_pass`、`fastcgi_param` 一长串模板，参数由 handler 直接生成。
+
+## Windows
+
+把 JHP 的 Windows 发行包解开，例如 `C:\jhp\`，里面既有内嵌引擎要的东西
+（`libjhp.dll`、`jhp-embed.cjs`、`ext\`），也有托管模式要的 `jhp-fpm.exe`。
+`libjhp.dll` 与 `frankenjhp.exe` 放在一起最省事（查找顺序见上文）：
+
+```caddyfile
+:8080 {
+	root * C:\sites\demo
+	jhp_server {
+		engine embedded
+		app_root C:\jhp
+		workers 4
+		watch
+	}
+	file_server
+}
+```
+
+托管模式（不想要 cgo 或暂时没编 libjhp.dll）把 `engine fpm` 写上即可，Windows 上没有
+unix socket，`workers 2` 会自动走 `127.0.0.1:<随机端口>`；此时 `frankenjhp.exe` 会把
+`JHP_ROOT` 设成 `binary` 所在目录，让 `jhp8ts.dll` 与 `ext\` 能被找到。
+
+## 构建与测试
+
+```bash
+go build -o frankenjhp ./cmd/frankenjhp              # 纯 Go 构建（托管 fpm 模式）
+go build -tags jhp_embed -o frankenjhp ./cmd/frankenjhp  # 内嵌模式（需 cgo 工具链）
+go vet ./...                                          # 静态检查
+go test ./...                                         # 单元/集成测试（无 JHP 也能跑：用内置假后端）
+scripts/smoke.sh                                      # 端到端冒烟（engine fpm）
+scripts/smoke.sh --embedded                           # 端到端冒烟（需要 libjhp.so）
+```
+
+也可以用 `EMBED=1 build/linux.sh`（Linux）或 `pwsh build/windows.ps1 -Embed`（Windows）
+出带引擎的发行包 —— 脚本会把 `libjhp.*` 一起放进压缩包。
+
+CI 见 `.github/workflows/linux.yaml`（构建 + 测试 + 冒烟 + 产物）与
+`.github/workflows/windows.yaml`（`frankenjhp.exe` + 模块注册检查；如需端到端，把 JHP 的
+Windows 发行包地址填进 `jhp_win64_zip_url`）。
+
+## 目录
+
+```
+cmd/frankenjhp/     入口：caddycmd.Main() + 标准模块 + 本模块
+module.go           http.handlers.jhp_server：路由、CGI 参数、103、watch、重试
+caddyfile.go        Caddyfile 指令解析
+fastcgi.go          最小 FastCGI 客户端（连接池 + KEEP_CONN）
+process.go          jhp-fpm 生命周期：选端点、启动、健康等待、重启、清理
+proc_unix.go        POSIX 进程组 / SIGTERM
+proc_windows.go     Windows 进程属性 / 终止
+static.go           静态文件、资产抽取、目录扫描
+embed/              内嵌引擎：cgo dlopen libjhp（embed_cgo.go）+ 无 cgo 时的 stub
+internal/fakefpm/   测试用的极小 FastCGI 后端（不依赖 Node）
+examples/           示例站点与 Caddyfile
+```
+
+## 许可
+
+与 JHP 一致。

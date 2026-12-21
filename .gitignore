@@ -1,0 +1,14 @@
+# Build output
+/frankenjhp
+/frankenjhp.exe
+/dist/
+/build/bin/
+*.log
+*.test
+*.exe
+*.dll
+*.so
+*.dylib
+
+# Local runtime scratch
+/.run/

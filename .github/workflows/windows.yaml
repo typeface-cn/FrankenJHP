@@ -1,0 +1,122 @@
+name: windows
+
+# Builds frankenjhp.exe and packs a release zip.
+#
+# The end-to-end step uses the bundled fake FastCGI responder, so it needs only
+# Go. Supply `jhp_win64_zip_url` (workflow_dispatch) with a JHP Windows release
+# zip — jhp-fpm.exe + jhp8ts.dll + jhp-runtime.cjs + ext\ — to additionally run
+# the smoke test against the real runtime.
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      jhp_win64_zip_url:
+        description: "JHP Windows x64 release zip URL (leave empty to skip the real-runtime step)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: build & test (windows/amd64)
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: go version
+        shell: pwsh
+        run: go version
+
+      - name: build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          go build ./...
+          New-Item -ItemType Directory -Force -Path build\bin\windows-amd64 | Out-Null
+          go build -trimpath -ldflags "-s -w" -o build\bin\windows-amd64\frankenjhp.exe ./cmd/frankenjhp
+          if ($LASTEXITCODE -ne 0) { throw "go build frankenjhp failed" }
+          go build -trimpath -ldflags "-s -w" -o build\bin\windows-amd64\fakefpm.exe ./cmd/fakefpm
+          if ($LASTEXITCODE -ne 0) { throw "go build fakefpm failed" }
+
+      - name: vet
+        shell: pwsh
+        run: go vet ./...
+
+      - name: unit & integration tests
+        shell: pwsh
+        run: go test -count=1 ./...
+
+      - name: version & module registration
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          .\build\bin\windows-amd64\frankenjhp.exe version
+          $mods = .\build\bin\windows-amd64\frankenjhp.exe list-modules 2>&1 | Out-String
+          if ($mods -notmatch "http\.handlers\.jhp_server") {
+            Write-Host $mods
+            throw "jhp_server module is not registered"
+          }
+          Write-Host "jhp_server registered"
+          if (-not ($mods -match "http\.handlers\.file_server")) { throw "file_server missing" }
+          if (-not ($mods -match "http\.encoders\.zstd")) { throw "encode zstd missing" }
+
+      - name: smoke test (fake runtime)
+        shell: pwsh
+        run: pwsh -NoProfile -File scripts/smoke.ps1 -Port 30081
+
+      - name: smoke test (real JHP runtime)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.jhp_win64_zip_url != '' }}
+        shell: pwsh
+        env:
+          JHP_ZIP: ${{ inputs.jhp_win64_zip_url }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $zip = Join-Path $env:RUNNER_TEMP "jhp-win64.zip"
+          curl.exe -fL --retry 3 --retry-delay 2 -o $zip $env:JHP_ZIP
+          if (-not (Test-Path $zip)) { throw "download failed" }
+          if ((Get-Item $zip).Length -lt 1MB) { throw "downloaded zip looks truncated" }
+          $dir = Join-Path $env:RUNNER_TEMP "jhp"
+          Expand-Archive -Path $zip -DestinationPath $dir -Force
+          $fpm = Get-ChildItem -Path $dir -Recurse -Filter jhp-fpm.exe | Select-Object -First 1
+          if (-not $fpm) { throw "jhp-fpm.exe not found in the zip" }
+          Write-Host "using $($fpm.FullName)"
+          & $fpm.FullName -v
+          pwsh -NoProfile -File scripts/smoke.ps1 -Port 30082 -JhpFpm $fpm.FullName
+
+      - name: pack release
+        shell: pwsh
+        run: pwsh -NoProfile -File build/windows.ps1 -Arch amd64
+
+      - name: report sizes
+        shell: pwsh
+        run: |
+          Get-ChildItem dist\*.zip, build\bin\windows-amd64\*.exe | Format-Table Name, Length
+          .\build\bin\windows-amd64\frankenjhp.exe version
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frankenjhp-windows
+          path: |
+            dist/*.zip
+            build/bin/windows-amd64/frankenjhp.exe
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: publish release assets
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.zip
+          generate_release_notes: true

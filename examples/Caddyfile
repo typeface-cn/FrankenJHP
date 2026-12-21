@@ -1,0 +1,34 @@
+# FrankenJHP — JHP served the FrankenPHP way.
+#
+#   frankenjhp run --config examples/Caddyfile --adapter caddyfile
+#
+# Everything Caddy gives you (HTTP/2, HTTP/3, automatic HTTPS, gzip/zstd,
+# structured logs) applies to JHP templates without extra plumbing.
+
+{
+	admin off
+	# Local demo: plain HTTP on :30000. Remove `auto_https off` and use a real
+	# hostname (e.g. `example.com {`) to get automatic TLS instead.
+	auto_https off
+}
+
+:30000 {
+	root * ./examples/public
+
+	# jhp_server must run before file_server: it owns `.jhp` and the
+	# front-controller fallback, file_server handles the rest.
+	jhp_server {
+		# `engine embedded` runs templates inside this process through libjhp
+		# (FrankenPHP's model); `engine fpm` supervises jhp-fpm over FastCGI.
+		# `auto` uses embedded when the binary was built with -tags jhp_embed.
+		engine auto
+		binary node ../jhp/bin/jhp-fpm
+		workers 2
+		watch
+		early_hints
+		max_body 8M
+	}
+
+	encode zstd gzip
+	file_server
+}
