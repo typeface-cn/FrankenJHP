@@ -62,7 +62,10 @@ jobs:
         run: go test -count=1 ./...
 
       - name: smoke test (fake runtime)
-        run: scripts/smoke.sh
+        # `bash <script>` rather than `./<script>`: git stores a mode bit that a
+        # Windows checkout cannot keep, so these files arrive as 100644 and
+        # `./scripts/smoke.sh` dies with "Permission denied" (exit 126).
+        run: bash scripts/smoke.sh
 
       - name: smoke test (real JHP runtime)
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.jhp_repo != '' }}
@@ -74,14 +77,14 @@ jobs:
           git clone --depth 1 --branch "$JHP_REF" "$JHP_REPO" /tmp/jhp
           node --version
           ls /tmp/jhp/bin
-          JHP_FPM="node /tmp/jhp/bin/jhp-fpm" scripts/smoke.sh
+          JHP_FPM="node /tmp/jhp/bin/jhp-fpm" bash scripts/smoke.sh
 
       - name: pack release
         # The shipping binary must carry the dlopen() bridge. A build tag leaves
         # no trace at run time, so assert it from the packed tarball itself
         # instead of trusting build/linux.sh.
         run: |
-          NO_PACKAGE=0 ./build/linux.sh amd64 arm64
+          NO_PACKAGE=0 bash build/linux.sh amd64 arm64
           version=$(sed -n 's/^[[:space:]]*Version[[:space:]]*=[[:space:]]*"\(.*\)"/\1/p' module.go | head -1)
           rm -rf /tmp/packed && mkdir -p /tmp/packed
           tar -xzf "dist/frankenjhp-${version}-linux-amd64.tar.gz" -C /tmp/packed

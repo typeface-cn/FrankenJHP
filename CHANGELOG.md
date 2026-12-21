@@ -24,6 +24,13 @@ All notable changes to FrankenJHP are recorded here. The format follows
   现在用一份 JHP win64 包跑两遍冒烟（fpm + 进程内），普通 push 会从 JHP 最新 release
   取包，取不到就跳过而不是失败。
 
+### 修正
+
+- Linux CI 的 `smoke test (fake runtime)` 报 `scripts/smoke.sh: Permission denied`
+  （exit 126）：git 只存 mode 位，Windows 上的 checkout / 网页上传都会把 `.sh` 存成
+  100644，`./scripts/smoke.sh` 因此不可执行。workflow 改成 `bash scripts/smoke.sh`、
+  `bash build/linux.sh`，不依赖执行位；README 的示例同步改成 `bash <脚本>`。
+
 ### 变更
 
 - **发布构建默认带 `-tags jhp_embed`**：`build/linux.sh` 的 `EMBED` 默认 1（`EMBED=0` 关），

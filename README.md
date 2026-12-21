@@ -67,7 +67,7 @@ YAML 就把它当嵌套映射，GitHub 直接判整份文件语法错，而编�
 # 1. 构建（内嵌模式产出约 65 MB 的单文件二进制）
 go build -tags jhp_embed -o frankenjhp ./cmd/frankenjhp
 #    或者直接铺垫好的发行包（默认就带内嵌能力，连 libjhp 一起打进压缩包）
-./build/linux.sh && ls dist/
+bash build/linux.sh && ls dist/
 
 # 2. 起站点（示例配置监听 :30000，站点目录 examples/public）
 ./frankenjhp run --config examples/Caddyfile --adapter caddyfile
@@ -222,8 +222,10 @@ go build -o frankenjhp ./cmd/frankenjhp              # 纯 Go 构建（托管 fp
 go build -tags jhp_embed -o frankenjhp ./cmd/frankenjhp  # 内嵌模式（需 cgo 工具链）
 go vet ./...                                          # 静态检查
 go test ./...                                         # 单元/集成测试（无 JHP 也能跑：用内置假后端）
-scripts/smoke.sh                                      # 端到端冒烟（engine fpm）
-scripts/smoke.sh --embedded                           # 端到端冒烟（需要 libjhp.so）
+bash scripts/smoke.sh                                 # 端到端冒烟（engine fpm）
+bash scripts/smoke.sh --embedded                      # 端到端冒烟（需要 libjhp.so）
+# 去掉 .sh 的执行位（Windows 上 checkout 的仓库就是这样）也照样能跑：
+# 用 `bash <脚本>` 调，不要用 `./<脚本>`
 ```
 
 `build/linux.sh`（Linux）与 `build/windows.ps1`（Windows）**默认**就编内嵌版并把
