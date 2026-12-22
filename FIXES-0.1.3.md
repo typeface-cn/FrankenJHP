@@ -89,6 +89,30 @@ worker 的 quit 分支先 `drain(w)`（把队列里的 job 置 `ErrClosed` 并 `
 - `parseSize` 顺带支持 `KiB/MiB/GiB`。
 - `CHANGELOG.md` 增加「未发布」条目记录本轮修复。
 
+### 第三轮再看 CI 日志补的两条
+
+前一轮 Windows CI（`50952220120`）显示：job 确实下载了解压后的 JHP 发行包，`libjhp.dll`、
+`jhp8ts.dll`、`jhp-embed.cjs`、`jhp-runtime.cjs`、`ext\` 都在 `$appRoot`，embedded smoke 用的
+是真实库。也就是说 CI 早就具备跑内嵌测试的条件，却一条没跑。
+
+- **`embed` 包的测试在 CI 里一直是 Skip**。`go test -count=1 ./...` 在「下载 JHP 包」那一步
+  之前执行，那时 `JHP_LIBRARY` 没设、机器上也没有库，四条用例全部 `t.Skip`。在 embedded
+  smoke 之后加一步 `go test -tags jhp_embed ./embed/`，设 `JHP_LIBRARY`（并同步
+  `JHP_EMBED_LIBRARY`，`Load()` 先读它）、`JHP_BUNDLE`、`JHP_ROOT`，只挑不需要仓库模板的
+  用例：`TestWorkersAreThreads`（N workers = N 个不同线程）、
+  `TestOneWorkerKeepsRequestsApart`（同一 worker 连续三次请求都渲染出 `1`，realm 没串）、
+  `TestCloseWhileIdle`、`TestDrainFailsQueuedJobs`、`TestExecReturnsWhenPoolStops`。
+  后三条正好是 P2-5 那组「关闭会不会悬挂」的运行时证据。渲染路径由 smoke 覆盖，所以
+  `TestConcurrentRequestsStayCorrect` 没放进来（它要读仓库里的 `index.jhp`，一个失败的模板
+  会让一条池测试红成编译错误的样子，误导定位）。
+- **`smoke.ps1 -Embedded` 从不改模板**，所以「内嵌模式下 `watch` 是空操作」也能一路绿——
+  这正是本轮 P2-3 的形态。现在这段会记录已有几条 `embedded JHP engine ready`，改动
+  `examples\public\index.jhp` 的 mtime，最多等 20 秒看有没有第二条 ready 行（有 = 池被重建），
+  再断言页面仍是 200。
+
+这两条是 CI 侧的改动，本机没有 PowerShell、也没有可用的 `libnode.so.108`，无法预先跑通，
+只能靠结构复查；它们会在下一次 Windows CI 第一次真正执行。
+
 ## 验证
 
 ```
@@ -109,6 +133,6 @@ gofmt -l .                                               无输出
 
 ## 未能验证
 
-- **内嵌引擎的一切运行时行为**：本机没有 `libnode.so.108`（`jhp/build/embed/libjhp.so` 的依赖缺失），`dlopen` 必然失败。`embed` 包的 4 条测试仍需 `JHP_LIBRARY` 指向一个能用的库，否则 Skip。因此 `watch` 在内嵌模式的重建池路径、`EnginePool` 在真实 V8 下的并发，只有控制流层面的测试（`pool_close_test.go`）与代码审查，没有真实 isolate 的运行时证据。
-- **Windows 专有分支**：`FreeLibrary`、`_Thread_local`/`__declspec(thread)`、`LOAD_WITH_ALTERED_SEARCH_PATH` 未在 Windows 上编译验证；CI 的 Windows job 会覆盖编译与 smoke，不覆盖 `fpm <外部端点>` 这条 P1 路径（这也是给 `smoke.ps1` 补用例的原因）。本机没有 PowerShell，`smoke.ps1` 的改动只做了结构复查，未经解析器验证——它会在下一次 Windows CI 运行时第一次真正执行。
+- **内嵌引擎的一切运行时行为**：本机没有 `libnode.so.108`（`jhp/build/embed/libjhp.so` 的依赖缺失），`dlopen` 必然失败。`embed` 包的 4 条测试仍需 `JHP_LIBRARY` 指向一个能用的库，否则 Skip。因此 `watch` 在内嵌模式的重建池路径、`EnginePool` 在真实 V8 下的并发，只有控制流层面的测试（`pool_close_test.go`）与代码审查，没有真实 isolate 的运行时证据。**这一点已交给 Windows CI**：那里有真实 `libjhp.dll`，现在会跑池测试并验证 `watch` 重建池；但该改动本身未经一次 CI 执行，结果要等下一次 Windows job。
+- **Windows 专有分支**：`FreeLibrary`、`_Thread_local`/`__declspec(thread)`、`LOAD_WITH_ALTERED_SEARCH_PATH` 未在 Windows 上编译验证；CI 的 Windows job 覆盖编译与 smoke，并且（加用例之后）已实测跑到 `fpm <外部端点>` 这条 P1 路径（日志里的 `ok   external fpm endpoint (200)`）。本机没有 PowerShell，`smoke.ps1` 的改动只做了结构复查，未经解析器验证——前一轮 CI 已证明 `Stop-Tree` 与 external 用例能正常执行，这一轮新增的 `watch` 段同理要等下一次 CI。
 - **`jhp-fpm` 真实端到端**：本机无 `node` 可用的 JHP 运行时链路（`jhp-node` 缺失），FastCGI 后端一律用 `fakefpm`。协议层（`END_REQUEST` 状态、keep-alive、重连）已由自建 responder 覆盖，但 JHP 侧模板编译/执行未参与。

@@ -145,6 +145,20 @@ jobs:
           pwsh -NoProfile -File scripts/smoke.ps1 -Port 30083 -Embedded -LibJhp $lib.FullName -AppRoot $appRoot
           if ($LASTEXITCODE -ne 0) { throw "embedded smoke failed" }
 
+          # `go test ./...` runs before any libjhp exists, so the pool tests skip
+          # there. This job has just downloaded one: run the cases that need a real
+          # library — N workers really are N threads, one worker still gives every
+          # request a clean realm, and the shutdown paths return instead of hanging.
+          # The cases that render a repository template are left out; the smoke run
+          # above already covers rendering.
+          $env:CGO_ENABLED = "1"
+          $env:JHP_LIBRARY = $lib.FullName
+          $env:JHP_EMBED_LIBRARY = $lib.FullName
+          $env:JHP_BUNDLE = (Join-Path $appRoot "jhp-embed.cjs")
+          $env:JHP_ROOT = (Resolve-Path "examples\public").Path
+          go test -tags jhp_embed -count=1 -v -run "TestWorkersAreThreads|TestOneWorkerKeepsRequestsApart|TestCloseWhileIdle|TestDrainFailsQueuedJobs|TestExecReturnsWhenPoolStops" ./embed/
+          if ($LASTEXITCODE -ne 0) { throw "embed pool tests failed" }
+
       - name: pack release
         shell: pwsh
         # Same rule as Linux: unpack the zip and ask the binary itself whether it

@@ -11,6 +11,14 @@ All notable changes to FrankenJHP are recorded here. The format follows
 
 ### 修正
 
+- **Windows CI 现在真的跑内嵌引擎的测试**：这个 job 本来就会下载 JHP 发行包（`libjhp.dll`
+  + `jhp8ts.dll` + `jhp-embed.cjs`），但 `go test ./...` 在下载之前跑，所以 `embed` 包的
+  用例一直 `Skip`。加一步 `go test -tags jhp_embed ./embed/`，设 `JHP_LIBRARY`/`JHP_BUNDLE`，
+  跑「N workers = N 线程」「单 worker 每请求干净 realm」「Close 后拒绝」「关闭时排队作业不
+  悬挂」这四条——也就是这一轮改动里唯一没有运行时证据的那部分。
+- **Windows smoke 验证内嵌 `watch`**：`smoke.ps1 -Embedded` 之前只请求页面，从不改模板，
+  所以「watch 在内嵌模式下是空操作」这种状态也能一路绿。现在会改动 `index.jhp`、等日志里
+  出现第二条 `embedded JHP engine ready`（= 池被重建），再断言页面仍是 200。
 - **CI 覆盖 P1**：`scripts/smoke.sh` 与 `scripts/smoke.ps1` 各加一条 `engine fpm` + 外部
   `fakefpm` 端点用例。这是唯一「没有 runtimeProcess」的形态，也是 P1 唯一能在 CI 复现的
   路径——撤掉修复后这条断言立刻变红（本地已验证）。

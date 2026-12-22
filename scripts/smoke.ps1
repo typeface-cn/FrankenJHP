@@ -292,6 +292,38 @@ if ($raw -match '(?i)\[fonts\]') {
     Write-Host "ok   traversal blocked"
 }
 
+if ($Embedded) {
+    # P2-3: `watch` has to work for the embedded engine too. The supervised
+    # engine restarts a child process; here the watcher must build a new pool and
+    # close the old one, and the site has to stay up across that swap. Without a
+    # real libjhp nothing exercises this, and a silent no-op watcher looks exactly
+    # like a healthy site until someone edits a template.
+    $before = @(Select-String -Path $log -Pattern 'embedded JHP engine ready' -AllMatches).Count
+    if ($before -lt 1) {
+        Write-Host "FAIL embedded watch: no engine-ready line to compare against"
+        $fail = 1
+    } else {
+        (Get-Item (Join-Path $root "index.jhp")).LastWriteTime = Get-Date
+        $reloaded = $false
+        for ($i = 0; $i -lt 40; $i++) {
+            Start-Sleep -Milliseconds 500
+            $after = @(Select-String -Path $log -Pattern 'embedded JHP engine ready' -AllMatches).Count
+            if ($after -gt $before) {
+                $reloaded = $true
+                break
+            }
+        }
+        if ($reloaded) {
+            Write-Host "ok   embedded watch rebuilt the pool"
+        } else {
+            Write-Host "FAIL embedded watch: the pool was never rebuilt (template change ignored)"
+            Get-Content $log -ErrorAction SilentlyContinue | Select-Object -Last 10
+            $fail = 1
+        }
+        Check "after watch rebuild" 200 "$base/" "<code>embed</code>"
+    }
+}
+
 if (-not $Embedded) {
     # CODE-REVIEW-0.1.3 P1: `engine fpm` with an external endpoint is the only
     # shape where FrankenJHP owns no runtimeProcess, and the only shape where
