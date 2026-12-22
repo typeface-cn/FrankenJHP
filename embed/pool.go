@@ -100,6 +100,9 @@ func (p *EnginePool) start(w *worker) {
 		for {
 			select {
 			case <-p.quit:
+				// Anything already queued has to be failed here: Exec waits on
+				// j.done, and nothing else would ever close it.
+				p.drain(w)
 				// Freed on the thread that owns it, before it is unpinned.
 				engine.close()
 				return
@@ -112,6 +115,21 @@ func (p *EnginePool) start(w *worker) {
 			}
 		}
 	}()
+}
+
+// drain fails every job already handed to a worker that is shutting down.
+func (p *EnginePool) drain(w *worker) {
+	for {
+		select {
+		case j := <-w.jobs:
+			if j != nil {
+				j.err = ErrClosed
+				close(j.done)
+			}
+		default:
+			return
+		}
+	}
 }
 
 // Exec runs one request on a free worker thread.
@@ -135,9 +153,17 @@ func (p *EnginePool) Exec(request Request) (*Response, error) {
 		return nil, ErrClosed
 	}
 
-	<-j.done
-	p.idle <- w
-	return j.response, j.err
+	select {
+	case <-j.done:
+		p.idle <- w
+		return j.response, j.err
+	case <-p.quit:
+		// The worker may have exited between the send and its select, so drain
+		// cannot promise this job is answered. Report the shutdown instead of
+		// blocking the caller forever. The worker is not handed back: the pool is
+		// closing and no one will ask for it.
+		return nil, ErrClosed
+	}
 }
 
 // Size reports the number of worker threads.
@@ -169,7 +195,8 @@ func (p *EnginePool) Version() string {
 	return p.library.Version()
 }
 
-// Close stops every worker. Requests already running finish first; new ones
+// Close stops every worker. A request already inside engine.exec finishes; one
+// still queued on a worker gets ErrClosed rather than waiting forever; new ones
 // get ErrClosed.
 func (p *EnginePool) Close() {
 	if p == nil {

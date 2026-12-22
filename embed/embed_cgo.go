@@ -55,10 +55,19 @@ static void* jhp_dlopen(const char* path) {
 static void* jhp_dlsym(void* handle, const char* name) {
 	return (void*)GetProcAddress((HMODULE)handle, name);
 }
+static void jhp_dlclose(void* handle) {
+	FreeLibrary((HMODULE)handle);
+}
+// One buffer per thread: two goroutines can fail to load at once (a test suite
+// building several libraries in parallel), and a shared buffer lets one
+// overwrite the other's message before it is copied out.
+#ifdef _MSC_VER
+#define JHP_THREAD_LOCAL __declspec(thread)
+#else
+#define JHP_THREAD_LOCAL _Thread_local
+#endif
 static char* jhp_last_error(void) {
-	// Only consulted when LoadLibrary/GetProcAddress failed, i.e. once at
-	// start-up, so a single buffer is enough.
-	static char buffer[512];
+	static JHP_THREAD_LOCAL char buffer[512];
 	DWORD code = GetLastError();
 	buffer[0] = 0;
 	if (code == 0) return buffer;
@@ -72,6 +81,7 @@ static char* jhp_last_error(void) {
 #else
 static void* jhp_dlopen(const char* path) { return dlopen(path, RTLD_NOW | RTLD_GLOBAL); }
 static void* jhp_dlsym(void* handle, const char* name) { return dlsym(handle, name); }
+static void jhp_dlclose(void* handle) { dlclose(handle); }
 static char* jhp_last_error(void) { return dlerror(); }
 #endif
 
@@ -151,7 +161,13 @@ func Load() (*Library, error) {
 				libRef = library
 				return
 			}
-			libErr = err
+			// Keep the first failure: it belongs to the highest-priority
+			// candidate, which is the one the operator actually pointed at. The
+			// last error is usually just "libjhp.so: cannot open shared object
+			// file" from the bare loader path, which explains nothing.
+			if libErr == nil {
+				libErr = err
+			}
 		}
 		if libErr == nil {
 			libErr = ErrUnsupported
@@ -208,6 +224,9 @@ func OpenLibrary(path string) (*Library, error) {
 		resolved := C.jhp_dlsym(handle, cName)
 		C.free(unsafe.Pointer(cName))
 		if resolved == nil {
+			// Release the handle: keeping it would pin a broken library for the
+			// life of the process, and the caller may still load a good one.
+			C.jhp_dlclose(handle)
 			return nil, fmt.Errorf("%s: missing symbol %s", path, symbol.name)
 		}
 		*symbol.slot = resolved

@@ -1,6 +1,7 @@
 package frankenjhp
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -16,6 +17,10 @@ import (
 
 	"go.uber.org/zap"
 )
+
+// errNotListening marks "the child came up but never bound the endpoint", which
+// is the failure a lost port race produces and the one worth retrying.
+var errNotListening = errors.New("runtime did not start listening")
 
 // runtimeProcess supervises the `jhp-fpm` child process that actually executes
 // templates. FrankenPHP can run PHP inside its own threads; a JHP runtime is a
@@ -91,11 +96,38 @@ func (p *runtimeProcess) startInternal(ctx context.Context) error {
 	if p.cmd != nil {
 		return nil
 	}
-	if p.network == "" {
-		if err := p.pickEndpoint(); err != nil {
+
+	// pickEndpoint reserves a TCP port by listening once and closing it, so the
+	// port can be taken by someone else before the child binds it. That race is
+	// rare but it fails provision outright, so a TCP endpoint gets a few tries on
+	// fresh ports. A unix socket cannot lose this race.
+	attempts := 1
+	if p.network == "" || p.network == "tcp" {
+		attempts = 3
+	}
+
+	var err error
+	for attempt := 0; attempt < attempts; attempt++ {
+		if p.network == "" {
+			if err = p.pickEndpoint(); err != nil {
+				return err
+			}
+		}
+		err = p.launch(ctx)
+		if err == nil {
+			return nil
+		}
+		_ = p.stopLocked()
+		if !errors.Is(err, errNotListening) || p.network != "tcp" {
 			return err
 		}
+		p.network, p.address = "", ""
 	}
+	return err
+}
+
+// launch starts the child once on the endpoint p already picked.
+func (p *runtimeProcess) launch(ctx context.Context) error {
 	if _, err := os.Stat(p.binary[0]); err != nil && !strings.ContainsRune(p.binary[0], os.PathSeparator) {
 		if _, lookErr := exec.LookPath(p.binary[0]); lookErr != nil {
 			return fmt.Errorf("cannot find the JHP FastCGI server %q: %w", p.binary[0], lookErr)
@@ -147,7 +179,8 @@ func (p *runtimeProcess) startInternal(ctx context.Context) error {
 	}(p.done, cmd)
 
 	if err := p.waitReady(ctx, 15*time.Second); err != nil {
-		_ = p.stopLocked()
+		// The caller (startInternal) stops and cleans up on failure; doing it
+		// here too would double-release the socket directory.
 		return err
 	}
 	p.logger.Info("jhp-fpm is ready", zap.String("listen", p.listenArg()), zap.Int("workers", p.workers))
@@ -159,7 +192,7 @@ func (p *runtimeProcess) waitReady(ctx context.Context, timeout time.Duration) e
 	deadline := time.Now().Add(timeout)
 	for {
 		if time.Now().After(deadline) {
-			return fmt.Errorf("jhp-fpm did not start listening on %s within %s", p.listenArg(), timeout)
+			return fmt.Errorf("%w on %s within %s", errNotListening, p.listenArg(), timeout)
 		}
 		select {
 		case <-ctx.Done():
@@ -218,19 +251,48 @@ func (p *runtimeProcess) Addr() (network, address string) {
 }
 
 // Reload restarts the runtime, which drops compiled-template caches — the same
-// effect FrankenPHP's file watcher has. The old child is stopped first because
-// node's cluster workers cannot hand a listener over to a replacement; requests
-// that arrive during the swap are retried by the handler for a few seconds.
+// effect FrankenPHP's file watcher has. The replacement is built on a fresh
+// endpoint and only then is the old child retired: node's cluster workers cannot
+// hand a listener over to a replacement, and stopping first would leave the site
+// without a runtime whenever the new process fails to start.
 func (p *runtimeProcess) Reload(ctx context.Context) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if err := p.stopLocked(); err != nil {
+
+	oldCmd, oldDone := p.cmd, p.done
+	oldNetwork, oldAddress, oldTempDir := p.network, p.address, p.tempDir
+	p.cmd, p.done = nil, nil
+	p.network, p.address, p.tempDir = "", "", ""
+
+	if err := p.startInternal(ctx); err != nil {
+		// Roll back: the old child was never touched, so it keeps serving.
+		p.cmd, p.done = oldCmd, oldDone
+		p.network, p.address = oldNetwork, oldAddress
+		p.tempDir = oldTempDir
 		return err
 	}
-	// A fresh endpoint: an old process might still be releasing its own.
-	p.network = ""
-	p.address = ""
-	return p.startInternal(ctx)
+
+	p.retire(oldCmd, oldDone, oldTempDir)
+	return nil
+}
+
+// retire shuts down a child that is no longer serving. The replacement is
+// already listening, so a slow exit delays the reload but not the traffic.
+func (p *runtimeProcess) retire(cmd *exec.Cmd, done chan struct{}, tempDir string) {
+	if cmd != nil && cmd.Process != nil {
+		_ = terminate(cmd)
+		if done != nil {
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				_ = cmd.Process.Kill()
+				<-done
+			}
+		}
+	}
+	if tempDir != "" {
+		_ = os.RemoveAll(tempDir)
+	}
 }
 
 type logWriter struct {
@@ -240,25 +302,41 @@ type logWriter struct {
 	buf    []byte
 }
 
+// A child that writes megabytes without a newline (a progress bar using \r, a
+// dumped buffer) must not grow this buffer without bound.
+const (
+	maxLogLine = 64 << 10
+	maxLogTail = 4 << 10
+)
+
 func (w *logWriter) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.buf = append(w.buf, p...)
 	for {
-		idx := strings.IndexByte(string(w.buf), '\n')
+		idx := bytes.IndexByte(w.buf, '\n')
 		if idx == -1 {
 			break
 		}
 		line := strings.TrimRight(string(w.buf[:idx]), "\r")
 		w.buf = w.buf[idx+1:]
-		if line == "" {
-			continue
-		}
-		if w.level == "error" {
-			w.logger.Error(line)
-		} else {
-			w.logger.Info(line)
-		}
+		w.emit(line)
+	}
+	if len(w.buf) > maxLogLine {
+		head := string(w.buf[:maxLogTail])
+		w.buf = w.buf[:0]
+		w.emit(head + " … (truncated, no newline)")
 	}
 	return len(p), nil
+}
+
+func (w *logWriter) emit(line string) {
+	if line == "" {
+		return
+	}
+	if w.level == "error" {
+		w.logger.Error(line)
+		return
+	}
+	w.logger.Info(line)
 }

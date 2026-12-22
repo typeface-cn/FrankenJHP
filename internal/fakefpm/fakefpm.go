@@ -36,6 +36,12 @@ type Server struct {
 	wg     sync.WaitGroup
 	closed chan struct{}
 	once   sync.Once
+
+	// Live connections are tracked so Close can end them. Waiting on wg alone
+	// never returns while a client sits on a keep-alive connection between
+	// requests, which is exactly what the supervision tests do.
+	mu    sync.Mutex
+	conns map[net.Conn]struct{}
 }
 
 // Start listens on network/address ("unix" + path, or "tcp" + host:port) and
@@ -48,7 +54,7 @@ func Start(network, address string) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Server{ln: ln, closed: make(chan struct{})}
+	s := &Server{ln: ln, closed: make(chan struct{}), conns: map[net.Conn]struct{}{}}
 	s.wg.Add(1)
 	go s.accept()
 	return s, nil
@@ -57,12 +63,17 @@ func Start(network, address string) (*Server, error) {
 // Addr returns the address the server is listening on.
 func (s *Server) Addr() string { return s.ln.Addr().String() }
 
-// Close stops accepting and waits for in-flight connections.
+// Close stops accepting, drops live connections, and waits for the handlers.
 func (s *Server) Close() error {
 	var err error
 	s.once.Do(func() {
 		close(s.closed)
 		err = s.ln.Close()
+		s.mu.Lock()
+		for conn := range s.conns {
+			_ = conn.Close()
+		}
+		s.mu.Unlock()
 	})
 	s.wg.Wait()
 	return err
@@ -83,9 +94,25 @@ func (s *Server) accept() {
 			}
 			return
 		}
+		select {
+		case <-s.closed:
+			// Accepted after Close swept the connection set; it will never be
+			// served, so do not register it.
+			_ = conn.Close()
+			return
+		default:
+		}
+		s.mu.Lock()
+		s.conns[conn] = struct{}{}
+		s.mu.Unlock()
 		s.wg.Add(1)
 		go func() {
 			defer s.wg.Done()
+			defer func() {
+				s.mu.Lock()
+				delete(s.conns, conn)
+				s.mu.Unlock()
+			}()
 			s.serve(conn)
 		}()
 	}

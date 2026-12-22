@@ -118,9 +118,9 @@ curl http://127.0.0.1:30000/
 | `workers <n>` | `NumCPU` | 内嵌引擎是 worker 线程（= isolate）数量；`engine fpm` 时是 `jhp-fpm --workers`（`>1` 自动改用 TCP 端点） |
 | `ini <path>` | – | 传给 `jhp-fpm --config` |
 | `env KEY=VALUE` | – | 追加子进程环境变量，可重复 |
-| `watch` | 关 | 轮询站点目录（`.jhp`/`.ini`/`.html`），改动后重启运行时 |
+| `watch` | 关 | 轮询站点目录（`.jhp`/`.ini`/`.html`），改动后重启运行时；两种引擎都生效（内嵌引擎重建 worker 池，子进程模式重启 `jhp-fpm`），启动失败保留旧运行时 |
 | `early_hints` | 关 | 对 HTML 响应发 103 Early Hints，预加载页面引用的同源 css/js |
-| `max_body <size>` | `32M` | 请求体上限，超出返回 413 |
+| `max_body <size>` | `8M` | 请求体上限，超出返回 413；支持 `1KB`/`8M`/`1G` 与纯字节数 |
 
 站点级还可以直接用 Caddy 自带的一切：`encode zstd gzip`、`tls`、`header`、`log`……
 

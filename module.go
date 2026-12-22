@@ -102,18 +102,25 @@ type FrankenJHP struct {
 	address string
 
 	// Embedded engine (libjhp inside this process).
+	//
+	// runnerMu guards every read and write of runner: the pool is created on the
+	// first request (or at provision time), replaced by the watcher, and closed
+	// by Cleanup, which can all overlap with a request that is still in flight.
+	runnerMu      sync.Mutex
 	runner        embed.Runner
 	runnerStart   sync.Once
 	runnerPending bool
 	runnerErr     error
 	runnerRoot    string
 
-	stopWatch chan struct{}
-	// watchStart guards lazy watcher startup (the site root may only be known
-	// once the first request brings a replacer), stopWatchOnce guards cleanup.
-	watchStart    sync.Once
-	watchPending  bool
-	stopWatchOnce sync.Once
+	// watchStop is created by Provision and closed by Cleanup. A watcher that
+	// starts after Cleanup (the module can be unloaded while a request is still
+	// in flight) sees it closed and returns immediately, instead of leaking a
+	// goroutine that would later restart a runtime nobody owns.
+	watchMu      sync.Mutex
+	watchStop    chan struct{}
+	watchStart   sync.Once
+	watchPending bool
 }
 
 // CaddyModule returns the Caddy module information.
@@ -178,6 +185,8 @@ func (f *FrankenJHP) Provision(ctx caddy.Context) error {
 			zap.String("hint", "rebuild with -tags jhp_embed for in-process workers"))
 	}
 
+	f.watchStop = make(chan struct{})
+
 	if f.Engine != "fpm" && embed.Available() {
 		if docRoot == "" {
 			// The site root is only known per request; start on the first one.
@@ -190,53 +199,82 @@ func (f *FrankenJHP) Provision(ctx caddy.Context) error {
 			f.logger.Warn("embedded engine unavailable, falling back to FastCGI", zap.Error(err))
 		}
 	}
-	if f.runner != nil || f.runnerPending {
+	if f.currentRunner() != nil || f.runnerPending {
 		f.logger.Info("serving templates in-process",
 			zap.String("engine", "libjhp"), zap.Int("workers", f.Workers))
 		if f.Binary != "" {
 			f.logger.Warn("`binary` is ignored while the embedded engine is active; use `engine fpm` to supervise jhp-fpm")
 		}
+		// The watcher rebuilds the pool here, not a child process, so `watch`
+		// means the same thing for both engines.
+		f.startWatchIfNeeded(docRoot)
 		return nil
 	}
+
+	if err := f.startFastCGI(docRoot); err != nil {
+		return err
+	}
+	f.startWatchIfNeeded(docRoot)
+	return nil
+}
+
+// startFastCGI either points the handler at an external endpoint or starts a
+// supervised jhp-fpm and connects to it.
+//
+// It runs from Provision and, for the `auto` fallback, from the first request.
+// Caddy's provision context is done by then, so it uses its own: handing a
+// cancelled context to waitReady would make the fallback fail instantly with
+// ctx.Err() instead of starting the runtime.
+func (f *FrankenJHP) startFastCGI(docRoot string) error {
+	if f.client != nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
 
 	if f.FPM != "" {
 		f.network, f.address = parseEndpoint(f.FPM)
 		f.logger.Info("using an existing FastCGI endpoint", zap.String("address", f.FPM))
 	} else {
-		binary := f.Binary
-		if binary == "" {
-			binary = defaultRuntimeBinary()
-		}
-		argv := strings.Fields(binary)
+		argv := strings.Fields(f.Binary)
 		if len(argv) == 0 {
-			return fmt.Errorf("no JHP FastCGI server configured; set `binary` or install jhp-fpm")
+			argv = []string{defaultRuntimeBinary()}
 		}
-		f.proc = &runtimeProcess{
+		proc := &runtimeProcess{
 			binary:  argv,
 			root:    docRoot,
 			iniPath: f.Ini,
 			workers: f.Workers,
 			env:     f.Env,
-			logger:  f.logger.Named("jhp-fpm"),
+			logger:  f.logger,
 		}
-		if err := f.proc.start(ctx); err != nil {
-			return err
+		if err := proc.start(ctx); err != nil {
+			return fmt.Errorf("starting %s: %w", strings.Join(argv, " "), err)
 		}
-		f.network, f.address = f.proc.network, f.proc.address
+		f.proc = proc
+		f.network, f.address = proc.Addr()
+		f.logger.Info("supervising the JHP runtime",
+			zap.String("command", strings.Join(argv, " ")),
+			zap.String("address", f.address),
+			zap.Int("workers", f.Workers))
 	}
 
-	f.client = newFCGIClient(f.network, f.address, maxInt(f.Workers, 8), 60*time.Second)
-
-	if f.Watch && f.proc != nil {
-		if docRoot == "" {
-			// `root` came from the Caddyfile directive, so the directory is only
-			// known per request; start watching on the first one.
-			f.watchPending = true
-		} else {
-			f.startWatcher(docRoot)
-		}
-	}
+	f.client = newFCGIClient(f.network, f.address, f.Workers, 60*time.Second)
 	return nil
+}
+
+// startWatchIfNeeded starts the change watcher when `watch` is enabled. The
+// directory is only known per request when `root` comes from the Caddyfile
+// directive, so that case defers to the first request.
+func (f *FrankenJHP) startWatchIfNeeded(docRoot string) {
+	if !f.Watch {
+		return
+	}
+	if docRoot == "" {
+		f.watchPending = true
+		return
+	}
+	f.startWatcher(docRoot)
 }
 
 // Validate is where configuration mistakes that do not need I/O belong.
@@ -252,18 +290,25 @@ func (f *FrankenJHP) Validate() error {
 	return nil
 }
 
-// Cleanup stops the runtime and the watcher.
+// Cleanup stops the watcher, the embedded worker pool and the supervised runtime.
 func (f *FrankenJHP) Cleanup() error {
-	f.stopWatchOnce.Do(func() {
-		if f.stopWatch != nil {
-			close(f.stopWatch)
-			f.stopWatch = nil
-		}
-	})
-	if f.runner != nil {
-		f.runner.Close()
-		f.runner = nil
+	f.watchMu.Lock()
+	if f.watchStop != nil {
+		close(f.watchStop)
+		f.watchStop = nil
 	}
+	f.watchMu.Unlock()
+
+	// Take the runner out under the lock so a request that is between the nil
+	// check and Exec sees a closed pool (ErrClosed → 502) instead of a nil map.
+	f.runnerMu.Lock()
+	runner := f.runner
+	f.runner = nil
+	f.runnerMu.Unlock()
+	if runner != nil {
+		runner.Close()
+	}
+
 	if f.client != nil {
 		f.client.Close()
 	}
@@ -282,6 +327,21 @@ func (f *FrankenJHP) ServeHTTP(w http.ResponseWriter, r *http.Request, next cadd
 			if err := f.startRunner(root); err != nil {
 				f.logger.Error("starting the embedded JHP engine failed", zap.Error(err))
 				f.runnerErr = err
+				// `auto` promises a supervised jhp-fpm when the embedded engine is
+				// unavailable. A lazy start has to honour that too: with a
+				// Caddyfile `root` directive the root is only known here, so this
+				// is the path every typical site actually takes.
+				if f.Engine != "auto" {
+					return
+				}
+				if fallbackErr := f.startFastCGI(root); fallbackErr != nil {
+					f.logger.Error("falling back to FastCGI also failed", zap.Error(fallbackErr))
+					f.runnerErr = fmt.Errorf("%v; FastCGI fallback failed: %w", err, fallbackErr)
+					return
+				}
+				f.runnerErr = nil
+				f.logger.Warn("embedded engine unavailable, falling back to FastCGI", zap.Error(err))
+				f.startWatchIfNeeded(root)
 			}
 		})
 	}
@@ -373,26 +433,68 @@ func (f *FrankenJHP) resolve(root, urlPath string) (script, static string) {
 	return "", ""
 }
 
-// startRunner boots the embedded engine pool (libjhp inside this process).
-func (f *FrankenJHP) startRunner(root string) error {
+// engineOptions is what the pool needs to come up for a given document root.
+func (f *FrankenJHP) engineOptions(root string) embed.Options {
 	appRoot := f.AppRoot
 	if appRoot == "" {
 		if exe, err := os.Executable(); err == nil {
 			appRoot = filepath.Dir(exe)
 		}
 	}
-	runner, err := embed.Open(embed.Options{
+	return embed.Options{
 		Root:    root,
 		Ini:     f.Ini,
 		AppRoot: appRoot,
 		Bundle:  f.Bundle,
 		Workers: f.Workers,
-	})
+	}
+}
+
+// currentRunner is the pool a request should use, or nil.
+func (f *FrankenJHP) currentRunner() embed.Runner {
+	f.runnerMu.Lock()
+	defer f.runnerMu.Unlock()
+	return f.runner
+}
+
+// startRunner boots the embedded engine pool (libjhp inside this process).
+func (f *FrankenJHP) startRunner(root string) error {
+	f.runnerMu.Lock()
+	defer f.runnerMu.Unlock()
+
+	runner, err := embed.Open(f.engineOptions(root))
 	if err != nil {
 		return err
 	}
 	f.runner = runner
 	f.runnerRoot = root
+	f.logRunner(runner, root)
+	return nil
+}
+
+// reloadRunner replaces the pool after a template change. The replacement is
+// built before the old pool is closed, so a failed build leaves the previous
+// engine serving — the rollback `watch` promises. Closing the old pool waits for
+// its in-flight requests (EnginePool.Close), so no request is cut in half.
+func (f *FrankenJHP) reloadRunner(root string) error {
+	f.runnerMu.Lock()
+	defer f.runnerMu.Unlock()
+
+	runner, err := embed.Open(f.engineOptions(root))
+	if err != nil {
+		return err
+	}
+	old := f.runner
+	f.runner = runner
+	f.runnerRoot = root
+	f.logRunner(runner, root)
+	if old != nil && old != runner {
+		old.Close()
+	}
+	return nil
+}
+
+func (f *FrankenJHP) logRunner(runner embed.Runner, root string) {
 	fields := []zap.Field{
 		zap.String("engine", runner.Version()),
 		zap.Int("workers", runner.Size()),
@@ -402,11 +504,10 @@ func (f *FrankenJHP) startRunner(root string) error {
 		fields = append(fields, zap.Uint64s("threads", threads.Threads()))
 	}
 	f.logger.Info("embedded JHP engine ready", fields...)
-	return nil
 }
 
 // serveEmbedded runs one template through libjhp on a worker isolate.
-func (f *FrankenJHP) serveEmbedded(w http.ResponseWriter, r *http.Request, root, script string, body []byte) error {
+func (f *FrankenJHP) serveEmbedded(w http.ResponseWriter, r *http.Request, runner embed.Runner, root, script string, body []byte) error {
 	req := embed.Request{
 		Method:         r.Method,
 		URI:            r.RequestURI,
@@ -433,7 +534,7 @@ func (f *FrankenJHP) serveEmbedded(w http.ResponseWriter, r *http.Request, root,
 		}
 	}
 
-	resp, err := f.runner.Exec(req)
+	resp, err := runner.Exec(req)
 	if err != nil {
 		f.logger.Error("embedded engine request failed",
 			zap.String("script", script), zap.Error(err))
@@ -450,10 +551,7 @@ func (f *FrankenJHP) serveEmbedded(w http.ResponseWriter, r *http.Request, root,
 	if f.EarlyHints && isHTMLResponseBody(resp.Body, dst) && r.Method != http.MethodHead {
 		f.sendEarlyHints(w, resp.Body)
 	}
-	w.WriteHeader(resp.Status)
-	if r.Method != http.MethodHead {
-		_, _ = w.Write(resp.Body)
-	}
+	writeBody(w, r, resp.Status, resp.Body)
 	return nil
 }
 
@@ -462,8 +560,12 @@ func (f *FrankenJHP) serveEmbedded(w http.ResponseWriter, r *http.Request, root,
 func (f *FrankenJHP) roundTrip(ctx context.Context, params map[string]string, body []byte) (*fcgiResponse, error) {
 	var lastErr error
 	for attempt := 0; attempt < 12; attempt++ {
-		if netw, addr := f.proc.Addr(); addr != "" {
-			f.client.SetEndpoint(netw, addr)
+		// f.proc is nil when the endpoint came from `fpm` (or when a reload has
+		// not run yet); reading Addr() unconditionally is the original panic.
+		if f.proc != nil {
+			if netw, addr := f.proc.Addr(); addr != "" {
+				f.client.SetEndpoint(netw, addr)
+			}
 		}
 		resp, err := f.client.Do(ctx, params, body)
 		if err == nil {
@@ -492,10 +594,10 @@ func (f *FrankenJHP) serveScript(w http.ResponseWriter, r *http.Request, root, s
 		return caddyhttp.Error(http.StatusRequestEntityTooLarge, nil)
 	}
 
-	if f.runner != nil {
-		return f.serveEmbedded(w, r, root, script, body)
+	if runner := f.currentRunner(); runner != nil {
+		return f.serveEmbedded(w, r, runner, root, script, body)
 	}
-	if f.proc == nil && f.FPM == "" {
+	if f.proc == nil && f.client == nil {
 		// Nothing can run this template: say so instead of falling through to a
 		// nil process. `engine embedded` deliberately has no FastCGI fallback.
 		return caddyhttp.Error(http.StatusBadGateway,
@@ -526,11 +628,25 @@ func (f *FrankenJHP) serveScript(w http.ResponseWriter, r *http.Request, root, s
 		}
 		dst[name] = append([]string(nil), values...)
 	}
-	w.WriteHeader(resp.Status)
-	if r.Method != http.MethodHead {
-		_, _ = w.Write(resp.Body)
-	}
+	writeBody(w, r, resp.Status, resp.Body)
 	return nil
+}
+
+// writeBody sends the status and body, and gives a HEAD request the
+// Content-Length a GET would have carried: Go drops the body for HEAD and
+// nothing else fills the length in.
+func writeBody(w http.ResponseWriter, r *http.Request, status int, body []byte) {
+	if status == 0 {
+		status = http.StatusOK
+	}
+	if r.Method == http.MethodHead {
+		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	}
+	w.WriteHeader(status)
+	if r.Method == http.MethodHead {
+		return
+	}
+	_, _ = w.Write(body)
 }
 
 // scriptName is the URL path of a script, i.e. its path relative to the site
@@ -605,15 +721,36 @@ func (f *FrankenJHP) sendEarlyHints(w http.ResponseWriter, body []byte) {
 		return
 	}
 	header := w.Header()
-	header["Link"] = links
+	// A template may set its own Link header; the 103 adds to it instead of
+	// replacing it, and the final response keeps only the template's value.
+	existing := append([]string(nil), header.Values("Link")...)
+	header["Link"] = append(append([]string(nil), existing...), links...)
 	w.WriteHeader(http.StatusEarlyHints)
-	header.Del("Link")
+	if len(existing) == 0 {
+		header.Del("Link")
+	} else {
+		header["Link"] = existing
+	}
 }
 
-// startWatcher polls the document root and restarts the runtime on change.
+// startWatcher polls the document root and restarts the engine on change. Both
+// engines are watched: the embedded pool is rebuilt, the supervised process is
+// restarted, and either one keeps serving when the replacement fails.
 func (f *FrankenJHP) startWatcher(root string) {
-	stop := make(chan struct{})
-	f.stopWatch = stop
+	f.watchMu.Lock()
+	stop := f.watchStop
+	f.watchMu.Unlock()
+	if stop == nil {
+		return
+	}
+	select {
+	case <-stop:
+		// Cleanup already ran: a watcher started now would outlive the module
+		// and restart a runtime nobody owns.
+		return
+	default:
+	}
+
 	snapshot := scanTree(root)
 	f.logger.Info("watching for template changes", zap.String("root", root))
 
@@ -630,16 +767,35 @@ func (f *FrankenJHP) startWatcher(root string) {
 					continue
 				}
 				snapshot = current
-				reloadCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-				if err := f.proc.Reload(reloadCtx); err != nil {
+				if err := f.reloadEngine(root); err != nil {
 					f.logger.Error("reloading the JHP runtime failed", zap.Error(err))
 				} else {
 					f.logger.Info("templates changed, JHP runtime restarted")
 				}
-				cancel()
 			}
 		}
 	}()
+}
+
+// reloadEngine restarts whichever engine serves this root.
+func (f *FrankenJHP) reloadEngine(root string) error {
+	if f.currentRunner() != nil {
+		return f.reloadRunner(root)
+	}
+	if f.proc == nil {
+		return errors.New("no JHP runtime to reload")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := f.proc.Reload(ctx); err != nil {
+		return err
+	}
+	// The replacement listens on a freshly picked endpoint, so the pool has to
+	// follow it; otherwise the next request dials the retired child's port.
+	if f.client != nil {
+		f.client.SetEndpoint(f.proc.Addr())
+	}
+	return nil
 }
 
 // ------------------------------------------------------------------ helpers

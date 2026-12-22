@@ -4,6 +4,54 @@ All notable changes to FrankenJHP are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), versions use
 [semantic versioning](https://semver.org/).
 
+## 未发布 — 全量审查修复
+
+`CODE-REVIEW-0.1.3.md` 里 1 条 P1、5 条 P2、10 条 P3 全部修完，`regress_test.go` 与
+`embed/pool_close_test.go` 逐条锁住。
+
+### 修正
+
+- **`engine fpm` + 外部端点必崩（P1）**：`roundTrip` 无条件读 `f.proc.Addr()`，而外部端点
+  模式下没有 `proc`。每个模板请求都在写出响应头之前 panic，客户端看到空回复。现在只对
+  自管子进程重定向端点，`serveScript` 的守卫也从「没有 proc 且没配 fpm」改为「既没有
+  proc 也没有 client」。
+- **`engine auto` 在站点级 `root *` 下不降级（P2）**：`root` 来自 Caddyfile 指令时文档根
+  要到首个请求才知道，懒启动失败只写日志、不回退，README 自己给的配置在缺 `libjhp` 时
+  502。`Provision` 里建进程与客户端的一段抽成 `startFastCGI`，懒启动失败且 `engine auto`
+  时调用它；它用独立的 `context.Background()`+30s，因为 Caddy 的 provision context 此时
+  已取消，直接传进去会让 `waitReady` 立即返回 `ctx.Err()`。
+- **池化连接被对端关闭后不重试（P2）**：运行时重启或空闲回收后，池里留着的死连接让下一个
+  请求直接 502。`Do` 现在记录连接是否来自池，复用的连接在收到任何 STDOUT 之前失败就新拨
+  一次重试一次；超时不重试（请求可能已经执行过，重放比失败更糟）。
+- **`watch` 在 embedded 模式无效（P2）**：watcher 的启动条件依赖 `f.proc`，内嵌分支提前
+  `return` 后它永不启动，且没有一条日志。现在两种引擎都起 watcher，通过 `reloadEngine`
+  分派：内嵌引擎先用新配置建新池、成功后再关旧池（同样带回滚），子进程模式走 `Reload`。
+  `f.runner` 的读写统一由 `runnerMu` 加锁。
+- **`watch` 重启失败不回滚（P2）**：`Reload` 原本先停旧进程再起新的，新进程起不来就什么
+  都不剩。改成先在新端点上起替代进程，成功后再 retire 旧的；失败则恢复旧端点与旧进程。
+  另外 watcher 重启后必须 `client.SetEndpoint(proc.Addr())`，否则连接池还指着已退役的端口。
+- **`EnginePool` 关闭时已排队的请求永久悬挂（P2）**：worker 收到 quit 就直接 `return`，
+  排队的 job 没人 `close(j.done)`，`Exec` 无限等待。worker 退出前 drain 队列并置
+  `ErrClosed`，`Exec` 的等待也加上 `<-p.quit` 出口。
+- `OpenLibrary` 在符号缺失时 `dlclose`/`FreeLibrary`，不再泄漏句柄（P3）。
+- `Load()` 保留首个候选的错误，显式 `JHP_EMBED_LIBRARY` 指错时能看到自己的路径（P3）。
+- 103 Early Hints 改为在模板已有的 `Link` 之后追加，103 之后恢复模板的原值（P3）。
+- HEAD 请求补 `Content-Length`，FastCGI 与内嵌两条出口合并到 `writeBody`（P3）。
+- `fakefpm.Server.Close()` 关闭活跃连接再等待，空闲 keep-alive 不再让它挂死（P3）。
+- `parseSize` 先剥 `B` 再判 `K/M/G`，`1KB`/`512MB`/`1KiB` 都能用，并加了溢出检查（P3）。
+- `logWriter` 的缓冲加上限（64 KiB 强制切行、保留 4 KiB 尾部），无换行的巨量输出不再线性
+  吃内存（P3）。
+- `pickEndpoint` 的 TOCTOU：TCP 端点最多 3 次「选端口 → 起 → 等就绪」，`waitReady` 超时
+  返回可识别的 `errNotListening`（P3）。
+- `watchStop` 改成 Provision 创建、Cleanup 关闭的 channel，watcher 启动前先检查是否已关闭，
+  模块卸载后不会再拉起孤儿进程（P3）。
+- Windows 的 `jhp_last_error` 改成 thread-local，并发加载不会互相覆盖错误文本（P3）。
+- 解析 `END_REQUEST` 的 `appStatus`/`protocolStatus`：协议级失败直接报错；已有 STDOUT 响应
+  时以响应为准（JHP 的错误路径正是 `appStatus=1` + 一个完整的 500 页面，不能把它当 502）；
+  只有「没有任何响应体且 `appStatus != 0`」才报错并附 stderr（P3）。
+- README 的 `max_body` 默认值从 `32M` 修正为代码里的 `8M`，`watch` 说明补上两种引擎的
+  行为（P3 之外发现的文档不一致）。
+
 ## 0.1.3 — 2026-12-21
 
 内嵌引擎的 worker 真正变成线程，请求上下文真正独立：

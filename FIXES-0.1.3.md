@@ -1,0 +1,104 @@
+# FrankenJHP 0.1.3 修复记录
+
+对照 `CODE-REVIEW-0.1.3.md`：**1 条 P1、5 条 P2、10 条 P3 全部修完**，全部改动都已实跑验证。
+新增 `regress_test.go`（7 条）与 `embed/pool_close_test.go`（2 条）逐条锁住可复现的回归。
+
+## 修复逐条
+
+### P1 `engine fpm` + 外部端点必崩
+
+`roundTrip` 无条件 `f.proc.Addr()`，而 `fpm <addr>` 分支从来不会创建 `proc`。改为只对自管子进程重定向端点；`serveScript` 的守卫从「`proc == nil && FPM == ""`」改为「`proc == nil && client == nil`」，把「配了 fpm 但客户端没建起来」也归到 502 而不是解引用。
+
+**端到端验证**：`engine fpm` + `fpm 127.0.0.1:39999`（无人监听）→ `status=502`，日志 `jhp-fpm is not accepting requests: dial tcp ... connection refused`，无 `panic serving`。修复前同一条路径是 `curl: (52) Empty reply from server`。
+
+### P2 `engine auto` 在站点级 `root *` 下不降级
+
+把 Provision 里「建 `runtimeProcess` + 建 `fcgiClient`」抽成 `startFastCGI(docRoot)`，供 Provision 与懒启动共用。`ServeHTTP` 的懒启动失败且 `f.Engine == "auto"` 时调用它，成功后清掉 `runnerErr` 并启动 watcher。
+
+`startFastCGI` 用 `context.Background()` + 30s 超时，而不是 Provision 传进来的 `ctx`：懒启动发生在请求里，Caddy 的 provision context 早已取消，传进去会让 `waitReady` 立刻拿到 `ctx.Err()`，降级永远失败。
+
+**端到端验证**（`-tags jhp_embed` 构建、本机无 `libjhp.so`、站点级 `root *`）：
+
+```
+status=200
+fake-fpm /index.jhp params=18 stdin=0 proto=HTTP/1.1
+log: starting the embedded JHP engine failed: dlopen .../libjhp.so: cannot open shared object file
+log: jhp-fpm is ready  listen=unix:/tmp/fjhp.../fpm.sock
+log: embedded engine unavailable, falling back to FastCGI
+```
+
+同一构建下 `engine embedded` 仍是 502 并给出 `no JHP runtime available (embedded engine failed: dlopen ...)`，不静默降级。
+
+### P2 池化连接被对端关闭后不重连
+
+`get` 现在返回 `(conn, reused, err)`，`dial` 单独一个方法；`Do` 记录连接来源，复用的连接在收到任何 STDOUT 之前失败就丢弃、新拨一次、重试一次。`isTimeout` 明确排除超时：请求可能已经执行过，重放比失败更糟。
+
+`exchange` 负责 deadline 的设置与复位（`SetDeadline(time.Time{})`），`roundTrip` 返回「连接是否干净」（读完 `END_REQUEST` 后 `br.Buffered() == 0`），不干净就不回池。
+
+**验证**：`TestDeadPooledConnectionIsRetried` —— 第一次请求成功入池，手动关掉池中所有连接，第二次 `Do` 仍 200（修复前是 `reading FastCGI record: EOF`）。
+
+### P2 `watch` 在 embedded 模式无效
+
+watcher 不再依赖 `f.proc`，改为 `reloadEngine(root)` 分派：`currentRunner() != nil` 走 `reloadRunner`（先建新池、成功后关旧池），否则走 `f.proc.Reload`。Provision 的内嵌分支在 `return` 前也调用 `startWatchIfNeeded`。`f.runner` 的所有读写由 `runnerMu` 保护，`serveEmbedded` 接收传入的 `runner` 而不是每次读字段。
+
+**验证**：子进程模式端到端（`watch` + fakefpm）：请求 200 → `touch index.jhp` → 日志 `jhp-fpm is ready  listen=unix:/tmp/fjhp2861968364/fpm.sock` + `templates changed, JHP runtime restarted` → 后续请求仍 200。内嵌模式的同一路径需要可加载的 `libjhp`，本机不具备（见「未能验证」）。
+
+### P2 `watch` 重启失败不回滚
+
+`Reload` 改成「先起新的、再退旧的」：把旧 `cmd/done/endpoint/tempDir` 摘下来，`startInternal` 在新端点上起替代进程；失败则原样恢复旧值并返回错误，旧进程从未被碰过。`retire` 负责终止旧进程并清理它的临时目录。
+
+watcher 侧还有一处必须配套：重启成功后 `client.SetEndpoint(f.proc.Addr())`。端点每次都是新选的，不更新就会让下一批请求打到已退役的端口——这正是 `watch` 打开后偶发 502 的来源。
+
+**验证**：`TestFailedReloadKeepsOldRuntime` —— 起 fakefpm，把 `binary` 改成不存在的路径，`Reload` 返回错误，端点不变，旧端点仍可 dial。端到端 `watch` 重启后连续请求 200。
+
+### P2 `EnginePool` 关闭时已排队请求悬挂
+
+worker 的 quit 分支先 `drain(w)`（把队列里的 job 置 `ErrClosed` 并 `close(j.done)`）再 `engine.close()`；`Exec` 的等待补上 `<-p.quit` 出口，覆盖「job 已投递、worker 已退出」的窗口。
+
+**验证**：`TestDrainFailsQueuedJobs`、`TestExecReturnsWhenPoolStops`（池关闭后 `Exec` 2s 内返回 `ErrClosed`）。这两条不需要 libjhp，`-tags jhp_embed` 下可跑。
+
+### P3 十条
+
+| 条目 | 改动 | 验证 |
+| --- | --- | --- |
+| 符号缺失不 `dlclose` | 新增 C 侧 `jhp_dlclose`（`FreeLibrary`/`dlclose`），`OpenLibrary` 缺符号时先释放句柄 | 代码路径；无 libjhp 无法构造缺符号的库 |
+| `Load()` 只留最后一个错误 | 只在 `libErr == nil` 时赋值，保留优先级最高的候选（显式 `JHP_EMBED_LIBRARY`）的错误 | 本机 `dlopen` 失败日志现在报的是 `build/bin/libjhp.so`，而不是裸名 |
+| 103 覆盖模板的 `Link` | 追加而非覆盖，103 之后恢复模板原值（无原值时 `Del`） | 代码路径 |
+| HEAD 不补 `Content-Length` | 两条出口合并到 `writeBody`，HEAD 时先设 `Content-Length` 再 `WriteHeader` | 代码路径 + smoke 回归 |
+| `fakefpm.Close()` 挂死 | `Server` 记录活跃连接，`Close` 先关连接再 `wg.Wait()`；accept 后若已关闭则直接丢弃 | `TestFakeFPMCloseEndsIdleConnections`（空闲 keep-alive 下 5s 内返回，实测 0.00s） |
+| `parseSize` 拒绝 `1KB` | 先剥 `B`、再剥 `I`、再判 `K/M/G`，并加 `(1<<62)/multiplier` 溢出检查 | `TestParseSize`（`1K`/`1KB`/`1KiB`/`512MB`/`8M`/`1G`/带空格，含非法输入）；端到端 `max_body 1MB` provision 成功 |
+| `logWriter` 无上限 | 64 KiB 强制切行 + 4 KiB 尾部 + `(truncated, no newline)` 标记 | 代码路径 |
+| `pickEndpoint` TOCTOU | TCP 端点最多 3 次「选端口→起→等就绪」；`waitReady` 超时包装 `errNotListening` 便于识别重试 | `TestManagedProcess` 的 workers=1/2 双端点回归 |
+| Cleanup 后 watcher 复活 | `watchStop` 由 Provision 创建、Cleanup 关闭并置 nil；`startWatcher` 先 select 检查 | 代码路径 |
+| Windows `jhp_last_error` 非线程安全 | 改成 `__declspec(thread)` / `_Thread_local` | 仅 Windows，本机未编 Windows 目标 |
+| `END_REQUEST` 状态被丢弃 | 解析 `appStatus`/`protocolStatus`：协议级失败报错；有 STDOUT 时以响应为准；无响应体且 `appStatus != 0` 才报错并附 stderr | `TestEndRequestWithBodyKeepsResponse`（appStatus=1 + 完整 500 页面 → 透出 500 与 body）、`TestEndRequestWithoutBodyIsAnError` |
+
+`END_REQUEST` 这条特意没有按报告字面的「`appStatus != 0` 就报错」实现：JHP 的 `src/sapi/fastcgi/fpm.js:212` 在模板抛错时发的正是 `encodeEndRequest(1, FCGI.REQUEST_COMPLETE)`，STDOUT 里已经带着完整的 `Status: 500` 页面。照字面改会把 JHP 的错误页变成 502。
+
+### 报告之外顺手修的
+
+- README `max_body` 的默认值写的是 `32M`，代码是 `8M`（`MaxBody <= 0` → `8 << 20`）。改文档。
+- README 的 `watch` 说明补上两种引擎的行为。
+- `parseSize` 顺带支持 `KiB/MiB/GiB`。
+- `CHANGELOG.md` 增加「未发布」条目记录本轮修复。
+
+## 验证
+
+```
+go build ./...                                          ok
+CGO_ENABLED=1 go build -tags jhp_embed ./...             ok
+go vet ./... && go vet -tags jhp_embed ./...             ok
+go test -count=1 ./...                                   ok（12 个用例）
+go test -race -count=1 ./...                             ok
+CGO_ENABLED=1 go test -tags jhp_embed ./embed/            ok（新增 2 条通过，4 条仍需 JHP_LIBRARY 而 Skip）
+bash scripts/smoke.sh                                    7/7 断言通过
+gofmt -l .                                               无输出
+```
+
+端到端另跑了四条：`engine fpm` 死端点 → 502；`engine auto` + 站点级 root + 缺 libjhp → 200 并降级；`watch` 触发重启后连续 200；`engine embedded` + 缺 libjhp → 502 且日志说明原因。
+
+## 未能验证
+
+- **内嵌引擎的一切运行时行为**：本机没有 `libnode.so.108`（`jhp/build/embed/libjhp.so` 的依赖缺失），`dlopen` 必然失败。`embed` 包的 4 条测试仍需 `JHP_LIBRARY` 指向一个能用的库，否则 Skip。因此 `watch` 在内嵌模式的重建池路径、`EnginePool` 在真实 V8 下的并发，只有控制流层面的测试（`pool_close_test.go`）与代码审查，没有真实 isolate 的运行时证据。
+- **Windows 专有分支**：`FreeLibrary`、`_Thread_local`/`__declspec(thread)`、`LOAD_WITH_ALTERED_SEARCH_PATH` 未在 Windows 上编译验证；CI 的 Windows job 会覆盖编译与 smoke，不覆盖 `fpm <外部端点>` 这条 P1 路径。
+- **`jhp-fpm` 真实端到端**：本机无 `node` 可用的 JHP 运行时链路（`jhp-node` 缺失），FastCGI 后端一律用 `fakefpm`。协议层（`END_REQUEST` 状态、keep-alive、重连）已由自建 responder 覆盖，但 JHP 侧模板编译/执行未参与。

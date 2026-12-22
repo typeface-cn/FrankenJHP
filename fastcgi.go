@@ -29,6 +29,8 @@ const (
 	fcgiResponder = 1
 	fcgiKeepConn  = 1
 
+	fcgiRequestComplete = 0
+
 	fcgiVersion = 1
 	// Records carry a uint16 length; anything larger must be split.
 	maxRecordPayload = 0xffff
@@ -88,16 +90,22 @@ func (c *fcgiClient) SetEndpoint(network, address string) {
 	c.network, c.address = network, address
 }
 
-func (c *fcgiClient) get(ctx context.Context) (net.Conn, error) {
+func (c *fcgiClient) get(ctx context.Context) (conn net.Conn, reused bool, err error) {
 	c.mu.Lock()
 	if n := len(c.idle); n > 0 {
 		conn := c.idle[n-1]
 		c.idle = c.idle[:n-1]
 		c.mu.Unlock()
-		return conn, nil
+		return conn, true, nil
 	}
 	c.mu.Unlock()
 
+	conn, err = c.dial(ctx)
+	return conn, false, err
+}
+
+// dial always opens a fresh connection.
+func (c *fcgiClient) dial(ctx context.Context) (net.Conn, error) {
 	var d net.Dialer
 	conn, err := d.DialContext(ctx, c.network, c.address)
 	if err != nil {
@@ -133,32 +141,69 @@ func (c *fcgiClient) Close() {
 
 // Do sends one request and reads the full response.
 func (c *fcgiClient) Do(ctx context.Context, params map[string]string, body []byte) (*fcgiResponse, error) {
-	conn, err := c.get(ctx)
+	conn, reused, err := c.get(ctx)
 	if err != nil {
 		return nil, err
 	}
 
+	resp, clean, err := c.exchange(ctx, conn, params, body)
+	if err == nil && clean {
+		c.put(conn)
+		return resp, nil
+	}
+	_ = conn.Close()
+	if err == nil {
+		// The request succeeded but the connection cannot be reused.
+		return resp, nil
+	}
+
+	// A pooled connection can be closed by the runtime between requests — idle
+	// timeout, restart, crash — and the write then succeeds into a dead socket.
+	// One retry on a fresh connection is the difference between a working reload
+	// and a 502 for whichever request arrives first. Timeouts are excluded: the
+	// request may already have run, and replaying it is worse than failing.
+	if !reused || isTimeout(err) {
+		return nil, err
+	}
+	conn, err = c.dial(ctx)
+	if err != nil {
+		return nil, err
+	}
+	resp, _, err = c.exchange(ctx, conn, params, body)
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	c.put(conn)
+	return resp, nil
+}
+
+func isTimeout(err error) bool {
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
+// exchange runs one request/response pair. The returned bool reports whether the
+// connection is clean enough to keep (no unread bytes past END_REQUEST).
+func (c *fcgiClient) exchange(ctx context.Context, conn net.Conn, params map[string]string, body []byte) (*fcgiResponse, bool, error) {
 	deadline := time.Now().Add(c.timeout)
 	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
 		deadline = d
 	}
-	_ = conn.SetDeadline(deadline)
-
-	reusable := true
-	resp, err := c.roundTrip(conn, params, body)
+	if err := conn.SetDeadline(deadline); err != nil {
+		return nil, false, err
+	}
+	resp, clean, err := c.roundTrip(conn, params, body)
 	if err != nil {
-		reusable = false
-		_ = conn.Close()
-		return nil, err
+		return nil, false, err
 	}
-	if reusable {
-		_ = conn.SetDeadline(time.Time{})
-		c.put(conn)
+	if err := conn.SetDeadline(time.Time{}); err != nil {
+		return nil, false, err
 	}
-	return resp, nil
+	return resp, clean, nil
 }
 
-func (c *fcgiClient) roundTrip(conn net.Conn, params map[string]string, body []byte) (*fcgiResponse, error) {
+func (c *fcgiClient) roundTrip(conn net.Conn, params map[string]string, body []byte) (*fcgiResponse, bool, error) {
 	const requestID = 1
 	bw := bufio.NewWriter(conn)
 
@@ -167,7 +212,7 @@ func (c *fcgiClient) roundTrip(conn net.Conn, params map[string]string, body []b
 	binary.BigEndian.PutUint16(begin[0:2], fcgiResponder)
 	begin[2] = fcgiKeepConn
 	if err := writeRecord(bw, fcgiBeginRequest, requestID, begin); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
 	// PARAMS: encoded name/value pairs, terminated by an empty record.
@@ -178,12 +223,12 @@ func (c *fcgiClient) roundTrip(conn net.Conn, params map[string]string, body []b
 			n = maxRecordPayload
 		}
 		if err := writeRecord(bw, fcgiParams, requestID, pairs[:n]); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		pairs = pairs[n:]
 	}
 	if err := writeRecord(bw, fcgiParams, requestID, nil); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
 	// STDIN: the request body, terminated by an empty record.
@@ -193,15 +238,15 @@ func (c *fcgiClient) roundTrip(conn net.Conn, params map[string]string, body []b
 			n = maxRecordPayload
 		}
 		if err := writeRecord(bw, fcgiStdin, requestID, body[offset:offset+n]); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		offset += n
 	}
 	if err := writeRecord(bw, fcgiStdin, requestID, nil); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if err := bw.Flush(); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
 	resp := &fcgiResponse{Status: http.StatusOK, Headers: http.Header{}}
@@ -211,7 +256,7 @@ func (c *fcgiClient) roundTrip(conn net.Conn, params map[string]string, body []b
 	for {
 		typ, id, content, err := readRecord(br)
 		if err != nil {
-			return nil, fmt.Errorf("reading FastCGI record: %w", err)
+			return nil, false, fmt.Errorf("reading FastCGI record: %w", err)
 		}
 		if id != requestID {
 			continue
@@ -225,12 +270,26 @@ func (c *fcgiClient) roundTrip(conn net.Conn, params map[string]string, body []b
 		case fcgiStderr:
 			resp.Stderr = append(resp.Stderr, content...)
 		case fcgiEndRequest:
+			appStatus, protocolStatus := uint32(0), byte(0)
+			if len(content) >= 5 {
+				appStatus = binary.BigEndian.Uint32(content[0:4])
+				protocolStatus = content[4]
+			}
+			if protocolStatus != fcgiRequestComplete {
+				return nil, false, fmt.Errorf("jhp-fpm ended the request with protocol status %d", protocolStatus)
+			}
 			if stdout.Len() > 0 {
 				if err := parseCGIResponse(stdout.Bytes(), resp); err != nil {
-					return nil, err
+					return nil, false, err
 				}
+			} else if appStatus != 0 {
+				// The runtime failed before writing any response. Returning a 200
+				// with an empty body would hide it, so surface it instead.
+				return nil, false, fmt.Errorf("jhp-fpm ended the request with application status %d: %s",
+					appStatus, strings.TrimSpace(string(resp.Stderr)))
 			}
-			return resp, nil
+			// Unread bytes mean the framing is out of step; do not reuse the conn.
+			return resp, br.Buffered() == 0, nil
 		}
 	}
 }

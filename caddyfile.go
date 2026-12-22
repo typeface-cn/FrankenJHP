@@ -164,9 +164,13 @@ func (f *FrankenJHP) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 	return nil
 }
 
-// parseSize accepts plain bytes and the usual K/M/G suffixes.
+// parseSize accepts plain bytes and the usual suffixes: 1K, 1KB, 1KiB, 8M, 1G.
 func parseSize(value string) (int64, error) {
-	text := strings.TrimSpace(strings.ToUpper(value))
+	text := strings.ToUpper(strings.TrimSpace(value))
+	// Drop the byte suffix before looking for the multiplier; "1KB" is what
+	// people write, and reading K first made it fail on the leftover "B".
+	text = strings.TrimSuffix(text, "B")
+	text = strings.TrimSuffix(text, "I")
 	multiplier := int64(1)
 	switch {
 	case strings.HasSuffix(text, "K"):
@@ -176,10 +180,12 @@ func parseSize(value string) (int64, error) {
 	case strings.HasSuffix(text, "G"):
 		multiplier, text = 1<<30, strings.TrimSuffix(text, "G")
 	}
-	text = strings.TrimSuffix(text, "B")
 	n, err := strconv.ParseInt(strings.TrimSpace(text), 10, 64)
 	if err != nil || n <= 0 {
 		return 0, fmt.Errorf("invalid size %q", value)
+	}
+	if n > (1<<62)/multiplier {
+		return 0, fmt.Errorf("size %q is too large", value)
 	}
 	return n * multiplier, nil
 }
