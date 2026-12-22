@@ -113,6 +113,18 @@ worker 的 quit 分支先 `drain(w)`（把队列里的 job 置 `ErrClosed` 并 `
 这两条是 CI 侧的改动，本机没有 PowerShell、也没有可用的 `libnode.so.108`，无法预先跑通，
 只能靠结构复查；它们会在下一次 Windows CI 第一次真正执行。
 
+### 第四次：watch 断言自己写错了日志文件
+
+上一轮 Windows CI 红在自己新加的断言上：`FAIL embedded watch: no engine-ready line to
+compare against`，紧接着 `smoke test: FAILED`。内嵌引擎本身是好的——同一份日志里
+`ok   workers are threads (4 pinned OS threads: 6388,8100,2876,7180)`、`ok   embedded render
+(200)`、`ok   parallel requests (12 x 200 across 4 threads)` 全部通过。
+
+原因是 zap 把 Info 写到 **stderr**（`-RedirectStandardError $errLog`），而我只扫了
+`$log`（stdout），于是计数恒为 0。脚本里已有的 workers 断言本来就是
+`foreach ($file in @($log, $errLog))` 两个都读，新加的这段漏了。改成同样扫两个文件
+（`Count-EngineReadyLog`），失败时也把两个日志的末尾都打出来。
+
 ## 验证
 
 ```

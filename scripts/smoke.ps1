@@ -292,13 +292,24 @@ if ($raw -match '(?i)\[fonts\]') {
     Write-Host "ok   traversal blocked"
 }
 
+function Count-EngineReadyLog {
+    # zap sends Info to stderr, so the ready line lands in $errLog, not $log.
+    $n = 0
+    foreach ($f in @($log, $errLog)) {
+        if (-not (Test-Path -LiteralPath $f)) { continue }
+        try { $text = [string](Get-Content -LiteralPath $f -Raw) } catch { continue }
+        $n += ([regex]::Matches($text, 'embedded JHP engine ready')).Count
+    }
+    return $n
+}
+
 if ($Embedded) {
     # P2-3: `watch` has to work for the embedded engine too. The supervised
     # engine restarts a child process; here the watcher must build a new pool and
     # close the old one, and the site has to stay up across that swap. Without a
     # real libjhp nothing exercises this, and a silent no-op watcher looks exactly
     # like a healthy site until someone edits a template.
-    $before = @(Select-String -Path $log -Pattern 'embedded JHP engine ready' -AllMatches).Count
+    $before = Count-EngineReadyLog
     if ($before -lt 1) {
         Write-Host "FAIL embedded watch: no engine-ready line to compare against"
         $fail = 1
@@ -307,8 +318,7 @@ if ($Embedded) {
         $reloaded = $false
         for ($i = 0; $i -lt 40; $i++) {
             Start-Sleep -Milliseconds 500
-            $after = @(Select-String -Path $log -Pattern 'embedded JHP engine ready' -AllMatches).Count
-            if ($after -gt $before) {
+            if ((Count-EngineReadyLog) -gt $before) {
                 $reloaded = $true
                 break
             }
@@ -317,7 +327,7 @@ if ($Embedded) {
             Write-Host "ok   embedded watch rebuilt the pool"
         } else {
             Write-Host "FAIL embedded watch: the pool was never rebuilt (template change ignored)"
-            Get-Content $log -ErrorAction SilentlyContinue | Select-Object -Last 10
+            Get-Content $log, $errLog -ErrorAction SilentlyContinue | Select-Object -Last 10
             $fail = 1
         }
         Check "after watch rebuild" 200 "$base/" "<code>embed</code>"
