@@ -125,6 +125,18 @@ if ($Embedded) {
 "@ | Set-Content -Path $caddyfile -Encoding utf8
 }
 
+# Stop-Process kills only the process itself, and frankenjhp is killed with -Force,
+# so its Cleanup never runs: the supervised jhp-fpm and its cluster workers then
+# survive as orphans. That is what the CI log showed ("Terminate orphan process:
+# jhp-fpm" twice at the end of the run). taskkill /T takes the whole tree.
+function Stop-Tree($Process) {
+    if (-not $Process) { return }
+    & taskkill.exe /PID $Process.Id /T /F 2>$null | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        Stop-Process -Id $Process.Id -Force -ErrorAction SilentlyContinue
+    }
+}
+
 Write-Host "==> starting $(Split-Path $exe -Leaf) on :$Port (backend: $backend)"
 $server = Start-Process -FilePath $exe `
     -ArgumentList @("run", "--config", $caddyfile, "--adapter", "caddyfile") `
@@ -143,7 +155,7 @@ for ($i = 0; $i -lt 60; $i++) {
 if (-not $ready) {
     Write-Host "--- server log ---"
     Get-Content $log, $errLog -ErrorAction SilentlyContinue | Select-Object -Last 40
-    Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
+    Stop-Tree $server
     throw "server did not become ready"
 }
 
@@ -280,7 +292,78 @@ if ($raw -match '(?i)\[fonts\]') {
     Write-Host "ok   traversal blocked"
 }
 
-Stop-Process -Id $server.Id -Force -ErrorAction SilentlyContinue
+if (-not $Embedded) {
+    # CODE-REVIEW-0.1.3 P1: `engine fpm` with an external endpoint is the only
+    # shape where FrankenJHP owns no runtimeProcess, and the only shape where
+    # reading it panicked on every template request — the client got an empty
+    # reply instead of a response. The supervised cases all have a proc, so
+    # without this check CI cannot catch that regression.
+    $extPort = $Port + 10
+    $extAddr = "127.0.0.1:$($Port + 11)"
+    $fake = (Resolve-Path (Join-Path $bin "fakefpm.exe")).Path
+    $extFpm = Start-Process -FilePath $fake -ArgumentList @("--listen", $extAddr) `
+        -PassThru -RedirectStandardError (Join-Path $work "ext-fpm.err")
+
+    $extCaddyfile = Join-Path $work "Caddyfile.external"
+    @"
+{
+	admin off
+	auto_https off
+}
+
+:$extPort {
+	root * $root
+
+	jhp_server {
+		engine fpm
+		fpm $extAddr
+		workers 1
+	}
+
+	file_server
+}
+"@ | Set-Content -Path $extCaddyfile -Encoding utf8
+
+    $extLog = Join-Path $work "ext-server.log"
+    $extErr = "$extLog.err"
+    $extServer = Start-Process -FilePath $exe `
+        -ArgumentList @("run", "--config", $extCaddyfile, "--adapter", "caddyfile") `
+        -RedirectStandardOutput $extLog -RedirectStandardError $extErr -PassThru
+
+    $extBase = "http://127.0.0.1:$extPort"
+    $extReady = $false
+    for ($i = 0; $i -lt 40; $i++) {
+        Start-Sleep -Milliseconds 500
+        try {
+            Invoke-WebRequest -Uri "$extBase/app.css" -UseBasicParsing -TimeoutSec 2 | Out-Null
+            $extReady = $true
+            break
+        } catch { }
+    }
+    if (-not $extReady) {
+        Write-Host "FAIL external fpm: the server never came up"
+        Get-Content $extLog, $extErr -ErrorAction SilentlyContinue | Select-Object -Last 20
+        $fail = 1
+    } else {
+        try {
+            $res = Invoke-WebRequest -Uri "$extBase/index.jhp" -UseBasicParsing -TimeoutSec 10
+            if ([int]$res.StatusCode -eq 200 -and $res.Content -like "*fake-fpm /index.jhp*") {
+                Write-Host "ok   external fpm endpoint (200)"
+            } else {
+                Write-Host "FAIL external fpm endpoint: status $($res.StatusCode)"
+                $fail = 1
+            }
+        } catch {
+            $code = if ($_.Exception.Response) { [int]$_.Exception.Response.StatusCode } else { 0 }
+            Write-Host "FAIL external fpm endpoint: status $code"
+            $fail = 1
+        }
+    }
+    Stop-Tree $extServer
+    Stop-Tree $extFpm
+}
+
+Stop-Tree $server
 Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue
 
 if ($fail -ne 0) {

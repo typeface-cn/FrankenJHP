@@ -178,6 +178,64 @@ else
 	echo "ok   traversal blocked ($code)"
 fi
 
+# CODE-REVIEW-0.1.3 P1: `engine fpm` with an external endpoint never creates a
+# runtimeProcess, and that is the only shape where FrankenJHP must not read one.
+# Before the fix every template request panicked before writing a header, so the
+# client saw "empty reply from server" instead of a response. Nothing else in CI
+# covers this path — the supervised cases all have a proc.
+if [ "$embedded" != "1" ]; then
+	ext_port=$((port + 10))
+	ext_addr="127.0.0.1:$((port + 11))"
+	"$root/build/bin/fakefpm" --listen "$ext_addr" >"$work/ext-fpm.log" 2>&1 &
+	pids+=($!)
+
+	cat >"$work/Caddyfile.external" <<EOF
+{
+	admin off
+	auto_https off
+}
+
+:$ext_port {
+	root * $root/examples/public
+
+	jhp_server {
+		engine fpm
+		fpm $ext_addr
+		workers 1
+	}
+
+	file_server
+}
+EOF
+	"$root/build/bin/frankenjhp" run --config "$work/Caddyfile.external" --adapter caddyfile >"$work/ext-server.log" 2>&1 &
+	pids+=($!)
+
+	ext_ready=0
+	for _ in $(seq 1 40); do
+		if curl -fsS -o /dev/null "http://127.0.0.1:$ext_port/app.css" 2>/dev/null; then
+			ext_ready=1
+			break
+		fi
+		sleep 0.5
+	done
+	if [ "$ext_ready" != "1" ]; then
+		echo "FAIL external fpm: the server never came up" >&2
+		tail -n 20 "$work/ext-server.log" >&2 || true
+		fail=1
+	else
+		code=$(curl -sS -o "$work/ext.out" -w '%{http_code}' "http://127.0.0.1:$ext_port/index.jhp" || echo 000)
+		if [ "$code" = "200" ] && grep -qF "fake-fpm /index.jhp" "$work/ext.out"; then
+			echo "ok   external fpm endpoint ($code)"
+		else
+			echo "FAIL external fpm endpoint: status $code" >&2
+			head -c 200 "$work/ext.out" >&2 || true
+			echo >&2
+			tail -n 10 "$work/ext-server.log" >&2 || true
+			fail=1
+		fi
+	fi
+fi
+
 if [ "$fail" -ne 0 ]; then
 	echo "smoke test: FAILED" >&2
 	exit 1

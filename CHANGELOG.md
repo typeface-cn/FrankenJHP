@@ -11,6 +11,13 @@ All notable changes to FrankenJHP are recorded here. The format follows
 
 ### 修正
 
+- **CI 覆盖 P1**：`scripts/smoke.sh` 与 `scripts/smoke.ps1` 各加一条 `engine fpm` + 外部
+  `fakefpm` 端点用例。这是唯一「没有 runtimeProcess」的形态，也是 P1 唯一能在 CI 复现的
+  路径——撤掉修复后这条断言立刻变红（本地已验证）。
+- **Windows smoke 留孤儿进程**：`Stop-Process -Force` 只杀 frankenjhp 本身，它是被强杀的，
+  `Cleanup` 不会执行，托管的 `jhp-fpm`（及其 cluster worker）就留成了孤儿——CI 日志收尾
+  处的 `Terminate orphan process: jhp-fpm` 两次正是这么来的。改成 `taskkill /T`，杀整棵
+  进程树，失败再回退 `Stop-Process`。
 - **`engine fpm` + 外部端点必崩（P1）**：`roundTrip` 无条件读 `f.proc.Addr()`，而外部端点
   模式下没有 `proc`。每个模板请求都在写出响应头之前 panic，客户端看到空回复。现在只对
   自管子进程重定向端点，`serveScript` 的守卫也从「没有 proc 且没配 fpm」改为「既没有

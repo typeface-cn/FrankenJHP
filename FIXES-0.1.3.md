@@ -77,6 +77,13 @@ worker 的 quit 分支先 `drain(w)`（把队列里的 job 置 `ErrClosed` 并 `
 
 ### 报告之外顺手修的
 
+- **CI 完全没有覆盖 P1 的形态**。`engine fpm` + `fpm <外部端点>` 是唯一「没有 runtimeProcess」的路径，而 smoke 的三个形态（fakefpm 托管、真实 jhp-fpm 托管、内嵌）都有 proc。`scripts/smoke.sh` 与 `scripts/smoke.ps1` 各加一条用例：起一个 fakefpm，用 `engine fpm` + `fpm <它>` 起第二个实例，断言 `/index.jhp` 返回 200 且 body 含 `fake-fpm /index.jhp`。**反向验证**：把 `roundTrip` 的 nil 守卫撤掉后重跑 `smoke.sh`，这条用例立刻红（`smoke test: FAILED`），恢复后转绿。
+- **Windows smoke 收尾留孤儿进程**（CI 日志实证）。`Stop-Process -Id <pid> -Force` 只杀
+  frankenjhp 本身，而 -Force 是被强杀，`Cleanup` 不执行，托管的 `jhp-fpm` 及其 cluster
+  worker 变成孤儿——日志末尾 `Terminate orphan process: pid (6996) (jhp-fpm)` /
+  `pid (8056) (jhp-fpm)` / `pid (7352) (fakefpm)` 就是它。`smoke.ps1` 改成 `taskkill /PID
+  <pid> /T /F` 杀整棵树，退出码非 0 时回退 `Stop-Process`；三处调用点（启动失败、外部端点
+  用例的两条、主实例）统一走 `Stop-Tree`。
 - README `max_body` 的默认值写的是 `32M`，代码是 `8M`（`MaxBody <= 0` → `8 << 20`）。改文档。
 - README 的 `watch` 说明补上两种引擎的行为。
 - `parseSize` 顺带支持 `KiB/MiB/GiB`。
@@ -91,14 +98,17 @@ go vet ./... && go vet -tags jhp_embed ./...             ok
 go test -count=1 ./...                                   ok（12 个用例）
 go test -race -count=1 ./...                             ok
 CGO_ENABLED=1 go test -tags jhp_embed ./embed/            ok（新增 2 条通过，4 条仍需 JHP_LIBRARY 而 Skip）
-bash scripts/smoke.sh                                    7/7 断言通过
+bash scripts/smoke.sh                                    8/8 断言通过（含新增 external fpm）
 gofmt -l .                                               无输出
 ```
+
+新增的 external fpm 用例做过反向验证：撤掉 `roundTrip` 的 nil 守卫 → `smoke test: FAILED`；
+恢复 → `smoke test: ok`。也就是说 CI 以后能抓住 P1 这类回归，而不是靠人工端到端。
 
 端到端另跑了四条：`engine fpm` 死端点 → 502；`engine auto` + 站点级 root + 缺 libjhp → 200 并降级；`watch` 触发重启后连续 200；`engine embedded` + 缺 libjhp → 502 且日志说明原因。
 
 ## 未能验证
 
 - **内嵌引擎的一切运行时行为**：本机没有 `libnode.so.108`（`jhp/build/embed/libjhp.so` 的依赖缺失），`dlopen` 必然失败。`embed` 包的 4 条测试仍需 `JHP_LIBRARY` 指向一个能用的库，否则 Skip。因此 `watch` 在内嵌模式的重建池路径、`EnginePool` 在真实 V8 下的并发，只有控制流层面的测试（`pool_close_test.go`）与代码审查，没有真实 isolate 的运行时证据。
-- **Windows 专有分支**：`FreeLibrary`、`_Thread_local`/`__declspec(thread)`、`LOAD_WITH_ALTERED_SEARCH_PATH` 未在 Windows 上编译验证；CI 的 Windows job 会覆盖编译与 smoke，不覆盖 `fpm <外部端点>` 这条 P1 路径。
+- **Windows 专有分支**：`FreeLibrary`、`_Thread_local`/`__declspec(thread)`、`LOAD_WITH_ALTERED_SEARCH_PATH` 未在 Windows 上编译验证；CI 的 Windows job 会覆盖编译与 smoke，不覆盖 `fpm <外部端点>` 这条 P1 路径（这也是给 `smoke.ps1` 补用例的原因）。本机没有 PowerShell，`smoke.ps1` 的改动只做了结构复查，未经解析器验证——它会在下一次 Windows CI 运行时第一次真正执行。
 - **`jhp-fpm` 真实端到端**：本机无 `node` 可用的 JHP 运行时链路（`jhp-node` 缺失），FastCGI 后端一律用 `fakefpm`。协议层（`END_REQUEST` 状态、keep-alive、重连）已由自建 responder 覆盖，但 JHP 侧模板编译/执行未参与。
