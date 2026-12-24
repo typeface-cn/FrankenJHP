@@ -56,13 +56,15 @@ func (p *runtimeProcess) listenArg() string {
 
 // pickEndpoint reserves a socket path (POSIX) or a free loopback port.
 //
-// Loopback TCP is used on Windows (AF_UNIX support in node is uneven there) and
-// whenever more than one worker is requested: node's cluster module shares a TCP
-// listener between workers, but not a unix socket — with `--workers 2` and a
-// socket path every worker binds its own copy and the master ends up with no
-// listener at all, which shows up here as "never started listening".
+// A unix socket is preferred: nothing on the network can reach it, and there is
+// no port to lose to another process between picking and binding. Two cases
+// fall back to loopback TCP: Windows, where AF_UNIX support is uneven, and
+// runtimes whose workers each bind their own listener instead of inheriting the
+// master's descriptor (compiledFlavor.FPM.UnixWorkers) — with such a runtime a
+// socket path plus `-w 2` leaves every worker on its own socket and the master
+// with none, which shows up here as "never started listening".
 func (p *runtimeProcess) pickEndpoint() error {
-	if runtime.GOOS != "windows" && p.workers <= 1 {
+	if runtime.GOOS != "windows" && (p.workers <= 1 || compiledFlavor.FPM.UnixWorkers) {
 		dir, err := os.MkdirTemp("", "fjhp")
 		if err != nil {
 			return err
@@ -134,17 +136,13 @@ func (p *runtimeProcess) launch(ctx context.Context) error {
 		}
 	}
 
+	// The CLI belongs to the runtime, not to us: compiledFlavor is the only
+	// place that knows which flags this build's `jhp-fpm` accepts, and what its
+	// defaults are. Every flag it declares is always passed — `jhp-fpm` starts
+	// two workers (or jhp.fpm.max_children) when it is not told otherwise, so an
+	// omitted `-w 1` is a silently oversized site.
 	args := append([]string{}, p.binary[1:]...)
-	args = append(args, "--listen", p.listenArg())
-	if p.workers > 1 {
-		args = append(args, "--workers", strconv.Itoa(p.workers))
-	}
-	if p.root != "" {
-		args = append(args, "--docroot", p.root)
-	}
-	if p.iniPath != "" {
-		args = append(args, "--config", p.iniPath)
-	}
+	args = append(args, compiledFlavor.fpmArgs(p.listenArg(), p.workers, p.root, p.iniPath)...)
 
 	// Deliberately not exec.CommandContext: the caddy.Context that provisions a
 	// module is done once provisioning finishes, which would kill every child
@@ -164,6 +162,11 @@ func (p *runtimeProcess) launch(ctx context.Context) error {
 	cmd.Stdout = &logWriter{logger: p.logger, level: "info"}
 	cmd.Stderr = &logWriter{logger: p.logger, level: "error"}
 	cmd.SysProcAttr = sysProcAttr()
+	// Stdout/Stderr are log writers, so exec gives the child a pipe and copies it
+	// from a goroutine that Wait() joins. A forked jhp-fpm worker inherits that
+	// pipe and keeps writing to it, so Wait would block long after the master is
+	// gone. WaitDelay closes the pipe once the child itself has exited.
+	cmd.WaitDelay = 5 * time.Second
 
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("starting %s: %w", strings.Join(p.binary, " "), err)
@@ -220,7 +223,9 @@ func (p *runtimeProcess) stopLocked() error {
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):
-		_ = p.cmd.Process.Kill()
+		// The runtime did not take the hint (jhp-fpm's SIGTERM handler restarts
+		// accept(), so it usually does not); take the whole group down.
+		_ = killProcess(p.cmd)
 		<-done
 	}
 	p.cmd = nil

@@ -5,8 +5,14 @@
 #   JHP_FPM="node ../jhp/bin/jhp-fpm" scripts/smoke.sh
 #                               # same, but render real .jhp templates through JHP
 #   scripts/smoke.sh --embedded # render through libjhp inside this process
-#                               # (needs ../jhp/build/embed/libjhp.so, or
+#                               # (needs ../JHP-QuickJS/build/bin/libjhp.so, or
 #                               #  JHP_EMBED_LIBRARY=/path/to/libjhp.so)
+#   JHP_FLAVOR=v8 scripts/smoke.sh --embedded
+#                               # same, for a binary built against typeface-cn/JHP
+#
+# The embedded flavour is picked at build time: JHP_FLAVOR=quickjs (the default)
+# adds -tags jhp_embed, JHP_FLAVOR=v8 adds -tags jhp_embed,jhp_v8. Everything
+# below runs unchanged, because both flavours speak the same jhp-fpm CLI.
 #
 # Exits non-zero on the first failed assertion, so CI can rely on it.
 set -euo pipefail
@@ -18,6 +24,15 @@ if [ "${1:-}" = "--embedded" ]; then
 	embedded=1
 fi
 port=${PORT:-30080}
+flavor=${JHP_FLAVOR:-quickjs}
+case "$flavor" in
+quickjs) tags=jhp_embed ;;
+v8) tags=jhp_embed,jhp_v8 ;;
+*)
+	echo "smoke: JHP_FLAVOR must be quickjs or v8, not $flavor" >&2
+	exit 2
+	;;
+esac
 work=$(mktemp -d)
 pids=()
 
@@ -38,13 +53,23 @@ trap cleanup EXIT INT TERM
 echo "==> building"
 mkdir -p build/bin
 if [ "$embedded" = "1" ]; then
-	go build -tags jhp_embed -o build/bin/frankenjhp ./cmd/frankenjhp
-	lib=${JHP_EMBED_LIBRARY:-$root/../jhp/build/embed/libjhp.so}
-	if [ ! -f "$lib" ]; then
-		echo "smoke: libjhp not found at $lib (build it: ../jhp/build/embed.sh)" >&2
+	CGO_ENABLED=1 go build -tags "$tags" -o build/bin/frankenjhp ./cmd/frankenjhp
+	lib=${JHP_EMBED_LIBRARY:-}
+	if [ -z "$lib" ]; then
+		for candidate in "$root/../JHP-QuickJS/build/bin/libjhp.so" \
+			"$root/../jhp/build/bin/libjhp.so" \
+			"$root/../jhp/build/embed/libjhp.so"; do
+			if [ -f "$candidate" ]; then lib=$candidate; break; fi
+		done
+	fi
+	if [ -z "$lib" ] || [ ! -f "$lib" ]; then
+		echo "smoke: libjhp not found (set JHP_EMBED_LIBRARY=/path/to/libjhp.so)" >&2
 		exit 1
 	fi
 	export JHP_EMBED_LIBRARY="$lib"
+	# app_root is where the runtime keeps ext/ and, for V8, its JS bundle; the
+	# library's own directory is the dependable default.
+	app_root=${JHP_APP_ROOT:-$(cd "$(dirname "$lib")" && pwd)}
 else
 	go build -o build/bin/frankenjhp ./cmd/frankenjhp
 fi
@@ -63,7 +88,7 @@ if [ "$embedded" = "1" ]; then
 
 	jhp_server {
 		engine embedded
-		app_root $root/../jhp
+		app_root $app_root
 		watch
 		early_hints
 		max_body 8M
@@ -96,7 +121,7 @@ fi
 
 const=""
 [ "$embedded" = "1" ] && const="libjhp in-process"
-echo "==> starting frankenjhp on :$port (backend: ${const:-$backend})"
+echo "==> starting frankenjhp on :$port (flavor: $flavor, backend: ${const:-$backend})"
 ./build/bin/frankenjhp run --config "$work/Caddyfile" --adapter caddyfile >"$work/server.log" 2>&1 &
 pids+=($!)
 

@@ -13,11 +13,28 @@ func sysProcAttr() *syscall.SysProcAttr {
 	return &syscall.SysProcAttr{Setpgid: true}
 }
 
-// terminate asks the child to exit the way jhp-fpm expects (SIGTERM is what its
-// master listens on to stop cluster workers).
+// terminate asks the runtime to exit. The signal goes to the whole process
+// group, because `jhp-fpm -w N` forks workers: signalling only the master leaves
+// them holding the inherited listener, our stdout/stderr pipes and the socket
+// path, so the site keeps answering after FrankenJHP is gone.
 func terminate(cmd *exec.Cmd) error {
 	if cmd.Process == nil {
 		return nil
 	}
-	return cmd.Process.Signal(syscall.SIGTERM)
+	if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM); err != nil {
+		return cmd.Process.Signal(syscall.SIGTERM)
+	}
+	return nil
+}
+
+// killProcess is the last resort after the grace period: SIGKILL to the group,
+// not just the master, for the same reason.
+func killProcess(cmd *exec.Cmd) error {
+	if cmd.Process == nil {
+		return nil
+	}
+	if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err != nil {
+		return cmd.Process.Kill()
+	}
+	return nil
 }

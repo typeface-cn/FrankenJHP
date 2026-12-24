@@ -5,11 +5,14 @@
 #                                          # real JHP, supervised process
 #   pwsh scripts/smoke.ps1 -Embedded -LibJhp C:\jhp\dist\win64\libjhp.dll
 #                                          # libjhp inside this process
+#   pwsh scripts/smoke.ps1 -Embedded -Flavor v8 -LibJhp C:\jhp\dist\win64\libjhp.dll
+#                                          # same, for a typeface-cn/JHP (V8) runtime
 #
 # The embedded mode is the Windows counterpart of `scripts/smoke.sh --embedded`.
-# It builds with `-tags jhp_embed`, so it needs cgo and a libjhp built against a
-# `--shared` libnode. -AppRoot defaults to the directory holding the DLL, which
-# is where a JHP win64 release keeps jhp-embed.cjs, jhp-runtime.cjs and ext\.
+# -Flavor selects the runtime the binary is built against: `quickjs` (default,
+# -tags jhp_embed) or `v8` (-tags jhp_embed,jhp_v8, which also needs libnode and
+# jhp-embed.cjs). -AppRoot defaults to the directory holding the DLL, which is
+# where a win64 release keeps its runtime files and ext\.
 
 [CmdletBinding()]
 param(
@@ -18,8 +21,12 @@ param(
     [switch]$Embedded,
     [string]$LibJhp = "",
     [string]$AppRoot = "",
-    [int]$Workers = 0
+    [int]$Workers = 0,
+    [ValidateSet("quickjs", "v8")]
+    [string]$Flavor = "quickjs"
 )
+
+$embedTags = if ($Flavor -eq "v8") { "jhp_embed,jhp_v8" } else { "jhp_embed" }
 
 $ErrorActionPreference = "Stop"
 Set-Location (Join-Path $PSScriptRoot "..")
@@ -30,12 +37,13 @@ New-Item -ItemType Directory -Force -Path $bin | Out-Null
 $exe = if ($Embedded) { Join-Path $bin "frankenjhp-embed.exe" } else { Join-Path $bin "frankenjhp.exe" }
 
 if ($Embedded) {
-    Write-Host "==> building (cgo, -tags jhp_embed)"
+    Write-Host "==> building (cgo, -tags $embedTags, flavor $Flavor)"
     $env:CGO_ENABLED = "1"
     # Always rebuild: a stale embed binary would hide a broken binding behind a
-    # green smoke test.
-    go build -tags jhp_embed -o $exe ./cmd/frankenjhp
-    if ($LASTEXITCODE -ne 0) { throw "go build -tags jhp_embed failed" }
+    # green smoke test — and would also hide a flavour mismatch, since the tag
+    # is invisible at run time.
+    go build -tags $embedTags -o $exe ./cmd/frankenjhp
+    if ($LASTEXITCODE -ne 0) { throw "go build -tags $embedTags failed" }
 } elseif (-not (Test-Path $exe)) {
     Write-Host "==> building"
     go build -o $exe ./cmd/frankenjhp
@@ -62,13 +70,15 @@ if ($Embedded) {
     $env:JHP_EMBED_LIBRARY = $lib
     if (-not $AppRoot) { $AppRoot = Split-Path $lib -Parent }
     $AppRoot = (Resolve-Path $AppRoot).Path
-    if (-not (Test-Path (Join-Path $AppRoot "jhp-embed.cjs"))) {
-        throw "jhp-embed.cjs not found in $AppRoot (that directory is what -AppRoot points at)"
+    # The V8 runtime cannot start without its bundle; the QuickJS one has none and
+    # would reject a `bundle` line, so this check is per-flavour on purpose.
+    if ($Flavor -eq "v8" -and -not (Test-Path (Join-Path $AppRoot "jhp-embed.cjs"))) {
+        throw "jhp-embed.cjs not found in $AppRoot (the v8 flavour needs it; that directory is what -AppRoot points at)"
     }
     # The DLL's own dependencies (jhp8ts.dll, VC runtime) sit next to it in a
     # JHP release, and libnode is loaded by name, so PATH has to see them.
     $env:PATH = "$AppRoot;$env:PATH"
-    $backend = "libjhp in-process"
+    $backend = "libjhp in-process ($Flavor)"
 } else {
     $backend = if ($JhpFpm) { $JhpFpm } else { (Resolve-Path (Join-Path $bin "fakefpm.exe")).Path }
 }

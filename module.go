@@ -173,6 +173,28 @@ func (f *FrankenJHP) Provision(ctx caddy.Context) error {
 	default:
 		return fmt.Errorf("engine must be auto, embedded or fpm, not %q", f.Engine)
 	}
+
+	// Which runtime this binary drives is a build-time choice; say it once, up
+	// front, so an operator reading the log knows what a failure refers to.
+	f.logger.Info("JHP runtime selected at build time",
+		zap.String("runtime", compiledFlavor.Name),
+		zap.String("about", compiledFlavor.Summary),
+		zap.String("app_root", f.appRoot()))
+	// `bundle` is a V8-only knob. Accepting it silently on a QuickJS build would
+	// leave a config line that looks meaningful and does nothing.
+	if f.Bundle != "" && !compiledFlavor.Bundle {
+		return fmt.Errorf("bundle %q: this binary targets %s, which has no JavaScript bundle; `bundle` only applies to binaries built with -tags jhp_v8",
+			f.Bundle, compiledFlavor.Name)
+	}
+	// ext/ only matters to the in-process engine: a supervised jhp-fpm loads
+	// extensions from its own jhp.ini. Warning about it in fpm mode would send an
+	// operator looking for a directory that this process never reads.
+	usesEmbedded := f.Engine == "embedded" || (f.Engine == "auto" && embed.Available())
+	if usesEmbedded {
+		if advisory := compiledFlavor.extAdvisory(f.appRoot()); advisory != "" {
+			f.logger.Warn("extensions are not available", zap.String("detail", advisory))
+		}
+	}
 	// `embedded` is a promise about this process, `auto` is a preference.
 	// A binary without the cgo bridge can never dlopen libjhp, so saying
 	// "embedded" must fail loudly instead of quietly supervising jhp-fpm and
@@ -192,7 +214,7 @@ func (f *FrankenJHP) Provision(ctx caddy.Context) error {
 			// The site root is only known per request; start on the first one.
 			f.runnerPending = true
 			f.logger.Info("JHP runs embedded: workers start on the first request")
-		} else if err := f.startRunner(docRoot); err != nil {
+		} else if err := f.startEmbedded(docRoot); err != nil {
 			if f.Engine == "embedded" {
 				return err
 			}
@@ -201,7 +223,9 @@ func (f *FrankenJHP) Provision(ctx caddy.Context) error {
 	}
 	if f.currentRunner() != nil || f.runnerPending {
 		f.logger.Info("serving templates in-process",
-			zap.String("engine", "libjhp"), zap.Int("workers", f.Workers))
+			zap.String("engine", "libjhp"),
+			zap.String("runtime", compiledFlavor.Name),
+			zap.Int("workers", f.Workers))
 		if f.Binary != "" {
 			f.logger.Warn("`binary` is ignored while the embedded engine is active; use `engine fpm` to supervise jhp-fpm")
 		}
@@ -324,7 +348,7 @@ func (f *FrankenJHP) ServeHTTP(w http.ResponseWriter, r *http.Request, next cadd
 	root := f.rootFor(r)
 	if f.runnerPending {
 		f.runnerStart.Do(func() {
-			if err := f.startRunner(root); err != nil {
+			if err := f.startEmbedded(root); err != nil {
 				f.logger.Error("starting the embedded JHP engine failed", zap.Error(err))
 				f.runnerErr = err
 				// `auto` promises a supervised jhp-fpm when the embedded engine is
@@ -433,21 +457,43 @@ func (f *FrankenJHP) resolve(root, urlPath string) (script, static string) {
 	return "", ""
 }
 
+// appRoot is where this binary looks for the runtime's files (`libjhp`,
+// `ext/`, and for the V8 runtime the JS bundle): the configured `app_root`,
+// else the directory of the running executable.
+func (f *FrankenJHP) appRoot() string {
+	if f.AppRoot != "" {
+		return f.AppRoot
+	}
+	if exe, err := os.Executable(); err == nil {
+		return filepath.Dir(exe)
+	}
+	return ""
+}
+
 // engineOptions is what the pool needs to come up for a given document root.
 func (f *FrankenJHP) engineOptions(root string) embed.Options {
-	appRoot := f.AppRoot
-	if appRoot == "" {
-		if exe, err := os.Executable(); err == nil {
-			appRoot = filepath.Dir(exe)
-		}
-	}
+	appRoot := f.appRoot()
 	return embed.Options{
 		Root:    root,
 		Ini:     f.Ini,
 		AppRoot: appRoot,
-		Bundle:  f.Bundle,
+		// Only the V8 runtime loads a JavaScript bundle; resolveBundle answers
+		// "" for JHP-QuickJS, which compiles templates itself.
+		Bundle:  compiledFlavor.resolveBundle(appRoot, f.Bundle),
 		Workers: f.Workers,
 	}
+}
+
+// startEmbedded proves that this binary's runtime layout is on disk before
+// dlopen() gets a chance to report it as "libnode.so.108: cannot open shared
+// object file" — an error that names the library instead of the file the
+// operator forgot to install.
+func (f *FrankenJHP) startEmbedded(root string) error {
+	appRoot := f.appRoot()
+	if missing := compiledFlavor.missingFiles(appRoot, compiledFlavor.resolveBundle(appRoot, f.Bundle)); len(missing) > 0 {
+		return fmt.Errorf("%s; missing %s", compiledFlavor.layoutHint(appRoot), strings.Join(missing, ", "))
+	}
+	return f.startRunner(root)
 }
 
 // currentRunner is the pool a request should use, or nil.
@@ -497,6 +543,7 @@ func (f *FrankenJHP) reloadRunner(root string) error {
 func (f *FrankenJHP) logRunner(runner embed.Runner, root string) {
 	fields := []zap.Field{
 		zap.String("engine", runner.Version()),
+		zap.String("runtime", compiledFlavor.Name),
 		zap.Int("workers", runner.Size()),
 		zap.String("root", root),
 	}

@@ -135,15 +135,18 @@ jobs:
             exit 0
           }
           $appRoot = $lib.DirectoryName
-          if (-not (Test-Path (Join-Path $appRoot "jhp-embed.cjs"))) {
-            throw "$appRoot has libjhp.dll but no jhp-embed.cjs"
+          # Which runtime this zip carries decides both the build tag and what
+          # must sit next to the DLL: a JHP (V8) package ships jhp-embed.cjs and
+          # jhp-runtime.cjs, a JHP-QuickJS package has neither and does not need
+          # them. Ask the zip instead of assuming the V8 layout.
+          $flavor = if (Test-Path (Join-Path $appRoot "jhp-embed.cjs")) { "v8" } else { "quickjs" }
+          Write-Host "in-process: libjhp.dll at $appRoot (flavour $flavor)"
+          $deps = if ($flavor -eq "v8") { @("jhp8ts.dll", "jhp-runtime.cjs", "jhp-embed.cjs") } else { @("jhp8ts.dll") }
+          foreach ($dep in $deps) {
+            if (-not (Test-Path (Join-Path $appRoot $dep))) { throw "$dep is missing next to libjhp.dll (flavour $flavor)" }
           }
-          foreach ($dep in @("jhp8ts.dll", "jhp-runtime.cjs")) {
-            if (-not (Test-Path (Join-Path $appRoot $dep))) { throw "$dep is missing next to libjhp.dll" }
-          }
-          Write-Host "in-process: libjhp.dll at $appRoot"
-          pwsh -NoProfile -File scripts/smoke.ps1 -Port 30083 -Embedded -LibJhp $lib.FullName -AppRoot $appRoot
-          if ($LASTEXITCODE -ne 0) { throw "embedded smoke failed" }
+          pwsh -NoProfile -File scripts/smoke.ps1 -Port 30083 -Embedded -Flavor $flavor -LibJhp $lib.FullName -AppRoot $appRoot
+          if ($LASTEXITCODE -ne 0) { throw "embedded smoke failed (flavour $flavor)" }
 
           # `go test ./...` runs before any libjhp exists, so the pool tests skip
           # there. This job has just downloaded one: run the cases that need a real
@@ -154,9 +157,10 @@ jobs:
           $env:CGO_ENABLED = "1"
           $env:JHP_LIBRARY = $lib.FullName
           $env:JHP_EMBED_LIBRARY = $lib.FullName
-          $env:JHP_BUNDLE = (Join-Path $appRoot "jhp-embed.cjs")
           $env:JHP_ROOT = (Resolve-Path "examples\public").Path
-          go test -tags jhp_embed -count=1 -v -run "TestWorkersAreThreads|TestOneWorkerKeepsRequestsApart|TestCloseWhileIdle|TestDrainFailsQueuedJobs|TestExecReturnsWhenPoolStops" ./embed/
+          $embedTags = if ($flavor -eq "v8") { "jhp_embed,jhp_v8" } else { "jhp_embed" }
+          if ($flavor -eq "v8") { $env:JHP_BUNDLE = (Join-Path $appRoot "jhp-embed.cjs") }
+          go test -tags $embedTags -count=1 -v -run "TestWorkersAreThreads|TestOneWorkerKeepsRequestsApart|TestCloseWhileIdle|TestDrainFailsQueuedJobs|TestExecReturnsWhenPoolStops" ./embed/
           if ($LASTEXITCODE -ne 0) { throw "embed pool tests failed" }
 
       - name: pack release
@@ -167,6 +171,10 @@ jobs:
           $ErrorActionPreference = "Stop"
           pwsh -NoProfile -File build/windows.ps1 -Arch amd64
           if ($LASTEXITCODE -ne 0) { throw "build/windows.ps1 failed" }
+          # The V8 flavour has to package too: it is a different tag, a different
+          # exit path in build/windows.ps1 and a different dependency list.
+          pwsh -NoProfile -File build/windows.ps1 -Arch amd64 -Flavor v8
+          if ($LASTEXITCODE -ne 0) { throw "build/windows.ps1 -Flavor v8 failed" }
           $version = (Select-String -Path module.go -Pattern '^\s*Version\s*=\s*"(.*)"').Matches[0].Groups[1].Value
           $stage = Join-Path $env:RUNNER_TEMP "packed"
           if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }

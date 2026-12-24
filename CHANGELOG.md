@@ -4,6 +4,61 @@ All notable changes to FrankenJHP are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), versions use
 [semantic versioning](https://semver.org/).
 
+## 未发布 — 编译期选运行时（JHP-QuickJS / JHP）
+
+`libjhp` 有两个上游实现，导出同一套 C ABI，但打包方式和 `jhp-fpm` 的目录布局不同。现在由
+build tag 选一个，默认是 `typeface-cn/JHP-QuickJS`。
+
+### 新增
+
+- **`-tags jhp_v8` 切换到 `typeface-cn/JHP`（Node/V8）**；不带这个 tag 就是
+  `typeface-cn/JHP-QuickJS`（QuickJS 链在 `libjhp` 里，无 JS 包）。两个 tag 同时给会在编译期
+  报 `undefined: pick_one_runtime_flavour__…` —— 不设"上一次构建"这种隐式默认，也不允许一个
+  二进制同时对准两个库。
+- `runtime_flavor.go` 把两边的差异收在一张表里：库文件名、`ext/` 目录、是否要
+  `jhp-embed.cjs`、`jhp-fpm` 参数拼法、worker 能否共享 unix socket。`module.go`/`process.go`
+  里不再有 "libnode"、"jhp-embed.cjs"、`--listen` 这类硬编码。
+- `frankenjhp version` 多一行 `jhp runtime: <name> (<summary>)`，启动日志有
+  `"runtime":"jhp-quickjs"`。build tag 在运行时没有任何痕迹，只能让二进制自己报。
+- `build/linux.sh` 支持 `FLAVOR=v8`（产物名带 `-v8`），`build/windows.ps1` 支持
+  `-Flavor v8`；`scripts/smoke.sh` 支持 `JHP_FLAVOR=v8`，`scripts/smoke.ps1` 支持
+  `-Flavor v8`。打包时按 flavor 收依赖：QuickJS 包带 `libjhp.so` + `jhp8ts.so` + `ext/` +
+  `jhp-fpm`，V8 包带 `libjhp` + libnode + `jhp-embed.cjs`。
+- `flavor_test.go`：`fpmArgs` 的两种拼法、`-w` 恒传、V8 才有 docroot/bundle、`resolveBundle`
+  的搜索顺序、`missingFiles`、`extAdvisory`、`layoutHint`。CI 另跑一遍
+  `-tags jhp_embed,jhp_v8` 的 build + test，并断言"两个 tag 同时给必须编译失败"。
+
+### 变更
+
+- **`jhp-fpm` 一律用 `-l` / `-w` / `-c`**（JHP-QuickJS 的拼法），V8 flavor 也是。之前传的是
+  `--listen` / `--workers` / `--docroot`，JHP-QuickJS 的 `jhp-fpm` 不认识就**静默忽略**，
+  监听回落到 `jhp.fpm.listen`（`127.0.0.1:9000`），于是 `engine fpm` 永远等不到自己的端点：
+  `jhp-fpm exited before it started listening`，Caddy 从未开始监听，还留下 `ppid=1` 的孤儿。
+  参数名对齐后 `engine fpm` 才第一次真正能用（见下面"停止"一条）。
+- **`-w` 永远显式传，包括 `workers 1`**。`jhp-fpm` 自己的默认不是 1（未配置时 2 个进程，
+  配了 `jhp.fpm.max_children` 就按它），省掉这个 flag 等于让站点比配置里写的更大。
+- `workers > 1` 不再无条件改走 TCP 回环：QuickJS 的 `jhp-fpm` 是 master 先 `listen` 再 fork，
+  worker 继承同一个 fd，unix socket 在多 worker 下可用（实测 `-w 2` 起两个进程、
+  socket 一个、请求全 200）。只有 Windows 和 V8 flavor（worker 各自 listen）才回退 TCP。
+- `bundle` 在 QuickJS flavor 上配了就报错，不再是一条"看着有用、实际没人读"的配置；
+  `ext/` 缺失的告警只在 `engine embedded`（或 `auto` 且真能内嵌）时出现 —— 托管模式下
+  扩展由 `jhp-fpm` 按自己的 `jhp.ini` 加载。
+
+### 修正
+
+- **`engine fpm` 能起来却停不掉（P1-2 的宿主侧一半）**：`jhp-fpm` 把 `SIGTERM` 装成
+  `signal(SIGTERM, on_signal)`（glibc 含 `SA_RESTART`），主循环的 `accept()` 被自动重启，
+  `g_stop` 永不生效。FrankenJHP 现在把 `SIGTERM` 和随后的 `SIGKILL` 都发给
+  **整个进程组**（`syscall.Kill(-pid, …)`，`Setpgid` 本来就有），不再只杀 master 而把
+  worker 留成孤儿；`cmd.WaitDelay` 兜住"worker 继承 `cmd.Stdout` 管道导致 `cmd.Wait()` 永不
+  返回"——这正是之前 Ctrl-C 后 Caddy 卡住 10 秒以上、`shutdown complete` 不出现的原因。
+  实测：`SIGTERM` → 5 秒（等 `jhp-fpm` 那 5 秒无望的宽限）→ 整组杀掉 → `shutdown complete`、
+  `exit_code 0`、无残留进程、临时 socket 目录被清掉。上游把 `jhp_fpm.c` 的信号处理改成
+  "置标志 + 打断 accept" 之后，这 5 秒宽限自然消失。
+- `examples/public/index.jhp` 用 `typeof php_sapi_name === 'function'` 兜底：QuickJS 的
+  prelude 没有这个函数，示例站首个请求直接 502，README 的"快速开始"跟着一起坏。
+  现在两种 flavor 都能渲染（V8 下仍打印真实的 SAPI 名）。
+
 ## 未发布 — 全量审查修复
 
 `CODE-REVIEW-0.1.3.md` 里 1 条 P1、5 条 P2、10 条 P3 全部修完，`regress_test.go` 与

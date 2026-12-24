@@ -21,3 +21,12 @@ func terminate(cmd *exec.Cmd) error {
 	}
 	return cmd.Process.Kill()
 }
+
+// killProcess: Windows has no signal to escalate to, so the last resort is the
+// same as the first.
+func killProcess(cmd *exec.Cmd) error {
+	if cmd.Process == nil {
+		return nil
+	}
+	return cmd.Process.Kill()
+}

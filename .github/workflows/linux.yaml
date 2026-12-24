@@ -55,6 +55,24 @@ jobs:
         # at build time, libjhp.so is only opened at run time.
         run: CGO_ENABLED=1 go build -tags jhp_embed ./...
 
+      - name: build (v8 flavour)
+        # The other runtime must compile too: the two flavours share every file
+        # except flavor_quickjs.go / flavor_v8.go, and a refactor that only
+        # builds the default one is a broken release for whoever passes
+        # -tags jhp_v8. Unit tests run against it as well (fpmArgs, layoutHint).
+        run: |
+          CGO_ENABLED=1 go build -tags jhp_embed,jhp_v8 ./...
+          CGO_ENABLED=1 go test -count=1 -tags jhp_embed,jhp_v8 ./...
+
+      - name: both flavours at once must fail
+        # Picking two runtimes is a configuration error, and it has to surface at
+        # compile time — not as a binary that silently drove one of them.
+        run: |
+          if CGO_ENABLED=1 go build -tags jhp_embed,jhp_v8,jhp_quickjs ./... 2>/tmp/both.txt; then
+            echo "selecting both flavours compiled; the conflict guard is gone"; exit 1
+          fi
+          grep -q "pick_one_runtime_flavour" /tmp/both.txt || { cat /tmp/both.txt; exit 1; }
+
       - name: vet
         run: go vet ./...
 
@@ -67,17 +85,21 @@ jobs:
         # `./scripts/smoke.sh` dies with "Permission denied" (exit 126).
         run: bash scripts/smoke.sh
 
-      - name: smoke test (real JHP runtime)
+      - name: smoke test (real JHP-QuickJS runtime, in-process)
+        # Builds JHP-QuickJS from source and renders through libjhp in-process.
+        # This is the shape the default flavour ships in, so it is the one worth
+        # gating on: `jhp-fpm` is only reached by `engine fpm`.
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.jhp_repo != '' }}
         env:
           JHP_REPO: ${{ inputs.jhp_repo }}
           JHP_REF: ${{ inputs.jhp_ref }}
         run: |
           set -euo pipefail
-          git clone --depth 1 --branch "$JHP_REF" "$JHP_REPO" /tmp/jhp
-          node --version
-          ls /tmp/jhp/bin
-          JHP_FPM="node /tmp/jhp/bin/jhp-fpm" bash scripts/smoke.sh
+          git clone --depth 1 --branch "$JHP_REF" "$JHP_REPO" /tmp/JHP-QuickJS
+          cmake -S /tmp/JHP-QuickJS -B /tmp/JHP-QuickJS/build -DCMAKE_BUILD_TYPE=Release
+          cmake --build /tmp/JHP-QuickJS/build -j"$(nproc)"
+          JHP_EMBED_LIBRARY=/tmp/JHP-QuickJS/build/bin/libjhp.so bash scripts/smoke.sh --embedded
+          JHP_FPM=/tmp/JHP-QuickJS/build/bin/jhp-fpm bash scripts/smoke.sh
 
       - name: pack release
         # The shipping binary must carry the dlopen() bridge. A build tag leaves

@@ -34,6 +34,10 @@ func main() {
 		} else {
 			fmt.Println("embed support: no (built without -tags jhp_embed; engine auto = supervised jhp-fpm)")
 		}
+		// Which upstream runtime this binary is paired with is also a build tag,
+		// and getting it wrong is a link/startup failure deep inside dlopen().
+		name, summary := frankenjhp.Runtime()
+		fmt.Printf("jhp runtime: %s (%s)\n", name, summary)
 		return
 	}
 	caddycmd.Main()
